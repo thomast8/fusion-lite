@@ -1,0 +1,171 @@
+import { describe, expect, test } from 'bun:test'
+import { DEFAULTS, decodeLabel, encodeLabel, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage } from './lib'
+
+// Shape copied from real `amp config model-providers check-access` output (trimmed).
+const chatgpt = JSON.stringify({
+	ok: true,
+	modelRouting: { kind: 'model-provider', modelProviderName: 'ChatGPT', connectionType: 'model_provider_chatgpt' },
+})
+
+describe('billing guard', () => {
+	test('subscription routing passes even when paid fallback is blocked', () => {
+		const r = parseRouting('openai/gpt-6.1-terra', 'Warning: noise before JSON\n' + chatgpt)
+		expect(r.billing).toBe('subscription')
+		expect(routingBlocker(r, false)).toBeNull()
+	})
+
+	test('own API key and Amp credits are refused unless paid fallback is allowed', () => {
+		const key = parseRouting('openai/x', JSON.stringify({ ok: true, modelRouting: { kind: 'model-provider', modelProviderName: 'Work key', connectionType: 'model_provider_openai' } }))
+		const amp = parseRouting('openai/x', JSON.stringify({ ok: true, modelRouting: { kind: 'amp' } }))
+		expect(key.billing).toBe('own-api-key')
+		expect(amp.billing).toBe('amp-credits')
+		expect(routingBlocker(key, false)).toContain('pay per token')
+		expect(routingBlocker(amp, false)).toContain('Amp credits')
+		expect(routingBlocker(key, true)).toBeNull()
+		expect(routingBlocker(amp, true)).toBeNull()
+	})
+
+	test('a failed or unparseable check blocks even with paid fallback allowed', () => {
+		expect(routingBlocker(parseRouting('a/b', 'Error: not signed in'), true)).toContain('not signed in')
+		const failed = parseRouting('a/b', JSON.stringify({ ok: false, error: 'usage limit', modelRouting: { kind: 'model-provider', connectionType: 'model_provider_chatgpt' } }))
+		expect(routingBlocker(failed, true)).toContain('usage limit')
+	})
+})
+
+describe('parseReport', () => {
+	test('reads trailing status and escalation, case-insensitively', () => {
+		const r = parseReport('Changed src/a.ts.\nTests: 12 passed.\nstatus: Needs_Decision\nESCALATION: Should the cache be per-user?')
+		expect(r.status).toBe('needs_decision')
+		expect(r.escalation).toBe('Should the cache be per-user?')
+	})
+
+	test('"none" escalation is null; a STATUS mention mid-sentence is not a status line', () => {
+		expect(parseReport('STATUS: done\nESCALATION: none').escalation).toBeNull()
+		expect(parseReport('I set the STATUS: blocked flag in the enum.').status).toBe('unknown')
+	})
+})
+
+describe('resolveConfig', () => {
+	test('flat keys override defaults; invalid values fall back with a warning', () => {
+		const { config, warnings } = resolveConfig({
+			'fusionLite.reviewerModel': 'openai/gpt-6-sol',
+			'fusionLite.reviewerEffort': 'turbo',
+			'fusionLite.timeoutMinutes': 0,
+			'fusionLite.allowPaidFallback': 'yes',
+		})
+		expect(config.reviewerModel).toBe('openai/gpt-6-sol')
+		expect(config.reviewerEffort).toBe(DEFAULTS.reviewerEffort)
+		expect(config.timeoutMinutes).toBe(DEFAULTS.timeoutMinutes)
+		expect(config.allowPaidFallback).toBe(false)
+		expect(warnings).toHaveLength(3)
+	})
+
+	test('nested fusionLite object works and flat keys win over it', () => {
+		const { config } = resolveConfig({ fusionLite: { leadEffort: 'xhigh', maxParallel: 5 }, 'fusionLite.maxParallel': 2 })
+		expect(config.leadEffort).toBe('xhigh')
+		expect(config.maxParallel).toBe(2)
+	})
+})
+
+test('sumUsage treats null cache counts as zero and lists models once', () => {
+	const u = sumUsage([
+		{ model: 'm', inputTokens: 1, outputTokens: 2, cacheCreationInputTokens: null, cacheReadInputTokens: 10 },
+		undefined,
+		{ model: 'm', inputTokens: 3, outputTokens: 4, cacheCreationInputTokens: 5, cacheReadInputTokens: null },
+	])
+	expect(u).toEqual({ inputTokens: 4, outputTokens: 6, cacheCreationInputTokens: 5, cacheReadInputTokens: 10, inferences: 2, models: ['m'] })
+})
+
+describe('tiers config', () => {
+	test('custom tiers replace defaults; a defaultTier not among them falls back to the first tier', () => {
+		const { config, warnings } = resolveConfig({ fusionLite: { tiers: [{ name: 'a', model: 'x/a', effort: 'low', pushback: false }, { name: 'b', model: 'x/b', effort: 'high' }] } })
+		expect(config.tiers.map((t) => [t.name, t.pushback])).toEqual([['a', false], ['b', true]])
+		expect(resolveConfig({ fusionLite: { tiers: [{ name: 'a', model: 'x/a' }, { name: 'b', model: 'x/b', effort: 'default' }] } }).config.tiers.map((t) => t.effort)).toEqual([undefined, undefined])
+		expect(config.defaultTier).toBe('a')
+		expect(warnings).toHaveLength(1)
+	})
+
+	test('duplicate tier names or a bad effort reject the whole list', () => {
+		expect(resolveConfig({ fusionLite: { tiers: [{ name: 'a', model: 'x/a', effort: 'low' }, { name: 'a', model: 'x/b', effort: 'low' }] } }).config.tiers).toEqual(DEFAULTS.tiers)
+		expect(resolveConfig({ fusionLite: { tiers: [{ name: 'a', model: 'x/a', effort: 'fast' }] } }).config.tiers).toEqual(DEFAULTS.tiers)
+	})
+})
+
+describe('planSwitch', () => {
+	const tiers = DEFAULTS.tiers
+	const cfg = { switchContextTokens: 100_000, cacheColdMinutes: 5 }
+	const now = 1_000_000_000
+	const warm = { tier: 'terra', contextTokens: 40_000, lastActiveAt: now - 60_000 }
+
+	test('warm cache: same tier reuses, a downgrade waits, an escalation hands off anyway', () => {
+		expect(planSwitch(warm, 'terra', tiers, now, cfg).action).toBe('reuse')
+		const down = planSwitch(warm, 'luna', tiers, now, cfg)
+		expect(down).toMatchObject({ action: 'reuse', tier: 'terra' })
+		expect(planSwitch(warm, 'sol', tiers, now, cfg)).toMatchObject({ action: 'handoff', tier: 'sol' })
+	})
+
+	test('cold cache makes a downgrade free; the boundary is inclusive', () => {
+		expect(planSwitch({ ...warm, lastActiveAt: now - 5 * 60_000 }, 'luna', tiers, now, cfg)).toMatchObject({ action: 'handoff', tier: 'luna' })
+		expect(planSwitch({ ...warm, lastActiveAt: now - 5 * 60_000 + 1 }, 'luna', tiers, now, cfg).action).toBe('reuse')
+	})
+
+	test('a large context compacts even on the same tier', () => {
+		expect(planSwitch({ ...warm, contextTokens: 100_000 }, 'terra', tiers, now, cfg)).toMatchObject({ action: 'handoff', tier: 'terra' })
+		expect(planSwitch({ ...warm, contextTokens: 99_999 }, 'terra', tiers, now, cfg).action).toBe('reuse')
+	})
+
+	test('no sidekick, or one on a tier that no longer exists, starts fresh', () => {
+		expect(planSwitch(undefined, 'luna', tiers, now, cfg).action).toBe('new')
+		expect(planSwitch({ ...warm, tier: 'removed' }, 'luna', tiers, now, cfg).action).toBe('new')
+	})
+})
+
+test('ruleVerdict: done accepts, a question goes to the lead, anything short of done escalates', () => {
+	expect(ruleVerdict('done')).toBe('accept')
+	expect(ruleVerdict('needs_decision')).toBe('reclaim')
+	expect(['partial', 'blocked', 'unknown'].map((s) => ruleVerdict(s as any))).toEqual(['escalate', 'escalate', 'escalate'])
+})
+
+describe('availability', () => {
+	const tiers = DEFAULTS.tiers
+	test('the nearest available tier wins, stronger on a tie; none available gives undefined', () => {
+		// ChatGPT out: only Claude tiers (haiku, sonnet) remain.
+		const claude = new Set(['haiku', 'sonnet'])
+		expect(nearestAvailable(tiers, claude, 'terra')).toBe('sonnet')
+		expect(nearestAvailable(tiers, claude, 'luna')).toBe('haiku')
+		expect(nearestAvailable(tiers, claude, 'astra')).toBe('sonnet')
+		expect(nearestAvailable(tiers, new Set(), 'terra')).toBeUndefined()
+	})
+
+	test('escalation skips unavailable tiers and stops at the top', () => {
+		const noOpenAI = new Set(['haiku', 'sonnet'])
+		expect(nextAvailableAbove(tiers, noOpenAI, 'haiku')?.name).toBe('sonnet')
+		expect(nextAvailableAbove(tiers, noOpenAI, 'sonnet')).toBeUndefined()
+		expect(nextAvailableAbove(tiers, new Set(tiers.map((t) => t.name)), 'terra')?.name).toBe('sonnet')
+	})
+})
+
+describe('learning', () => {
+	test('labels round-trip, including the steered flag, and stay within the 32-character limit', () => {
+		const e = { key: '0ca4766c', tier: 'sonnet', outcome: 'partial' as const, fit: 'too_weak' as const, steered: true }
+		const l = encodeLabel(e)!
+		expect(l).toBe('fl-0ca4766c-sonnet-pwx')
+		expect(decodeLabel(l)).toEqual(e)
+		expect(encodeLabel({ ...e, tier: 'a-very-long-custom-tier-name' })).toBeNull()
+		expect(decodeLabel('fusion-lite')).toBeNull()
+	})
+
+	test('precedents rank by shared vocabulary and drop unrelated tasks', () => {
+		const mk = (key: string, brief: string) => ({ key, brief, tier: 'terra', outcome: 'success' as const, fit: 'right' as const, steered: false, at: '' })
+		const data = [mk('1', 'Fix flaky websocket reconnect race in client.ts'), mk('2', 'Rename sub to subtract in math.ts'), mk('3', 'Update README wording')]
+		const got = precedents('Investigate websocket reconnect race condition', data)
+		expect(got.map((e) => e.key)).toEqual(['1'])
+	})
+
+	test('credit: escalation or reclaim blames the tier; a lead redo is partial; clean done is right', () => {
+		expect(ruleCredit({ status: 'done', verdict: 'rules: accept', escalated: true, leadRedid: false })).toEqual({ outcome: 'failed', fit: 'too_weak' })
+		expect(ruleCredit({ status: 'blocked', verdict: 'jev: reclaim 72%', escalated: false, leadRedid: false }).fit).toBe('too_weak')
+		expect(ruleCredit({ status: 'done', verdict: 'accept', escalated: false, leadRedid: true }).outcome).toBe('partial')
+		expect(ruleCredit({ status: 'done', verdict: 'accept', escalated: false, leadRedid: false })).toEqual({ outcome: 'success', fit: 'right' })
+	})
+})

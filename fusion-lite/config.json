@@ -1,0 +1,46 @@
+{
+	"leadModel": "anthropic/claude-opus-5-5",
+	"leadEffort": "high",
+	"tiers": [
+		{
+			"name": "luna",
+			"model": "openai/gpt-6-luna",
+			"use": "Cheapest and fastest. Only trivial single-step work: one small well-specified edit, a lookup, or running one command and reporting its output. Weak at multi-step terminal work."
+		},
+		{
+			"name": "haiku",
+			"model": "anthropic/claude-haiku-5-5",
+			"use": "Very fast. Codebase search and exploration, reading and summarizing code, small well-defined fixes. Falls behind on long multi-step tasks. Uses the Claude quota shared with the lead."
+		},
+		{
+			"name": "terra",
+			"model": "openai/gpt-6.1-terra",
+			"use": "Scoped implementation in a few files, boilerplate, routine refactors, writing tests, running builds, quick checks. Reasons little, so harder multi-file work belongs higher."
+		},
+		{
+			"name": "sonnet",
+			"model": "anthropic/claude-sonnet-5-5",
+			"use": "Everyday features, bug fixes and tests when clearly described; good front-end and UI work; strong on terminal-heavy tasks. Token-hungry and uses the Claude quota shared with the lead."
+		},
+		{
+			"name": "sol",
+			"model": "openai/gpt-6.2-sol",
+			"use": "Strong, efficient coder for well-scoped hard work: multi-file changes, tricky bugs, performance, concurrency. Can stop at the first roadblock, so it needs clear instructions."
+		},
+		{
+			"name": "astra",
+			"model": "openai/gpt-6.3-astra",
+			"use": "Highest coding benchmark scores. Complex long-horizon implementation, hard debugging, large refactors, ambitious multi-module work. Heavy on quota."
+		}
+	],
+	"defaultTier": "terra",
+	"decisionModel": "typesafe/jev",
+	"switchContextTokens": 100000,
+	"cacheColdMinutes": 5,
+	"reviewerModel": "openai/gpt-6.3-astra",
+	"reviewerEffort": "high",
+	"allowPaidFallback": false,
+	"timeoutMinutes": 20,
+	"maxParallel": 3,
+	"maxRetries": 2
+}

@@ -1,0 +1,94 @@
+# Fusion Lite
+
+A two-model coding mode for Amp, after Cognition's Devin Fusion idea. A frontier **lead** plans, decides, reviews, and accepts. A cheaper **sidekick** explores, implements, writes tests, and runs builds in its own persistent child thread.
+
+| Role | Default | Billed through |
+| --- | --- | --- |
+| Lead | `anthropic/claude-opus-5-5`, effort `high` | Claude subscription |
+| Sidekick roster, weakest first | `luna` GPT-6 Luna, `haiku` Haiku 5.5, `terra` GPT-6.1 Terra (default), `sonnet` Sonnet 5.5, `sol` GPT-6.2 Sol, `astra` GPT-6.3 Astra | ChatGPT or Claude subscription |
+| Reviewer | `openai/gpt-6.3-astra`, effort `high` | ChatGPT subscription |
+| Router | `typesafe/jev` decision model | Amp credits, about $0.04 per million input tokens |
+
+Each roster entry carries a `use` description of its strengths, drawn from Amp's model guidance and December 2026 evaluations (Ramp SWE-Bench v2, Vals Terminal-Bench 4.1). The router uses those descriptions and prefers the cheaper model when two fit equally well. Fable 5.2 is not in the default roster because the tested Claude subscription did not include it.
+
+**Only subscription-billed models are eligible.** Before each delegation the plugin checks (cached for 10 minutes) which roster models your linked subscriptions serve right now. Models that would bill Amp credits or an API key are dropped, so when ChatGPT hits its limit the router picks among the Claude entries, and escalation skips unavailable models. If none qualify, delegation is refused.
+
+## Dynamic routing
+
+Fusion Lite does not force a handoff. The lead decides per step whether to do work itself or call `fusion_delegate`, and a decision model routes each delegation, in the spirit of Devin Fusion's mid-session classifiers:
+
+- **On each brief**, Jev picks the cheapest tier likely to succeed, or advises the lead to keep the task when it needs frontier judgment (at 70% or more). The lead can override with `tier`.
+- **On each report**, Jev decides to accept, escalate, or reclaim. Below 50% confidence it defers to the sidekick's own STATUS line. `escalate` retries once on the next tier within the same call, passing along the earlier report; `reclaim` hands the task back to the lead.
+- **Switch points.** Changing a thread's model loses its prompt cache, so the sidekick moves to a fresh thread only when that is cheap or worth it: when its context reaches `switchContextTokens` (plugin-side compaction), when its cache has gone cold after `cacheColdMinutes` idle, or when escalating. The old sidekick writes a handoff summary for the new one. A downgrade waits until the cache is cold.
+
+The lead's own model stays fixed for the thread; plugins cannot change it. Fusion Lite does not route reasoning effort. The lead defaults to `high`; the sidekicks use each model's Amp default.
+
+## Learn from prior work
+
+Jev labels a delegation at the end of the lead's turn and revisits that label if the next user message corrects the work. Fusion Lite stores the outcome and model fit as labels on the worker's Amp thread. On a new brief, it can retrieve similar cases from those threads and send up to five short examples to Jev. This reuses prior context without fine-tuning Jev. Brief excerpts can travel between projects through this history; set `decisionModel` to `none` to turn off decision calls.
+
+## Install
+
+For all projects and Orbs, copy the entire `fusion-lite/` directory into your Amp **User Plugins** repository and push there. Run `amp plugins repositories` to find that repository. To try it only in one checkout, copy the directory to `.amp/plugins/fusion-lite/` and reload Amp. Keep `index.ts`, `lib.ts`, and `config.json` together.
+
+Link Claude and ChatGPT in Amp's model provider settings. Jev uses Amp credits by default; if you do not want that, set `decisionModel` to `none` before running Fusion Lite.
+
+## Select it
+
+Open the model picker, then **Other Models → Your Agents → Fusion Lite**. In the CLI, pick it from the mode selector. The thread header shows "Fusion Lite", and child threads show "Fusion sidekick", "Fusion scout", or "Fusion reviewer" under the lead thread.
+
+## Configure
+
+Edit `config.json` beside `index.ts` in your User Plugins repository, then push. Every tool call rereads the file, and new threads pick up the lead change. All keys are optional; invalid values fall back to the default and appear as warnings in `fusion_status`.
+
+| Key | Meaning |
+| --- | --- |
+| `leadModel`, `leadEffort` | Lead model and reasoning effort |
+| `tiers` | Sidekick roster, weakest first: `name`, `model`, `use` (what the model is good for; the router reads it), `pushback` (whether it may challenge the plan), and optional `effort`. Efforts are omitted by default, so each model runs at Amp's own default effort. |
+| `defaultTier` | Tier used when the router is off or fails |
+| `decisionModel` | `typesafe/jev`, `openai/gpt-6-luna`, `google-vertex/gemini-decision-1`, or `none` for rules only |
+| `switchContextTokens` | Context size that triggers a sidekick handoff (100000) |
+| `cacheColdMinutes` | Idle time after which a model switch is free (5) |
+| `reviewerModel`, `reviewerEffort` | Cross-provider reviewer |
+| `allowPaidFallback` | `false` (default) refuses to start a worker on a model that Amp credits or a pay-per-token API key would serve |
+| `timeoutMinutes` | Longest single worker turn before it is cancelled (20) |
+| `maxParallel` | Concurrent worker turns per lead thread (3) |
+| `maxRetries` | Unsuccessful re-delegations of one task label (2) |
+
+Run `amp plugins show-agent-options` for valid model IDs and efforts. Where a client exposes plugin settings, `fusionLite.<key>` entries in Amp settings override `config.json`. Orbs currently expose none, so use the file.
+
+## Tools the lead gets
+
+- `fusion_delegate` (always visible): brief the sidekick with task, reason, label, files, constraints, and acceptance criteria. Writing tasks can reuse one persistent sidekick thread per lead while the plugin process stays connected. After a reload, the next task starts a fresh worker. Only one writing task runs at a time; `readOnly: true` tasks run in parallel in fresh scout threads with edit tools excluded. Returns the report, `STATUS`, `ESCALATION`, thread ID, time, and tokens.
+- `fusion_review` (deferred, through `tool_search`/`code_exec`): one skeptical review from the other provider, for high-risk changes only.
+- `fusion_status` (deferred): model assignments, routing checks, the persistent sidekick, and a ledger of every delegation with reason, outcome, escalation, attempt, time, and tokens. `cost: true` adds Amp-billed cost per worker thread.
+
+The lead mode removes `Task` and `create_thread`, so all bulk work goes through the sidekick.
+
+## Safety rails
+
+- **Router billing.** Decision-model calls bill Amp credits, not subscriptions. If they fail, for example with no credits, routing falls back to rules.
+- **Billing guard.** Before starting workers, the plugin checks routing with `amp config model-providers check-access`. This check sends a tiny inference through normal routing and can itself use Amp credits. The plugin refuses to start a worker if its check points to Amp credits or an API key, unless `allowPaidFallback` is true. This preflight does not lock future routing or govern the lead's billing. Use Amp's workspace billing controls if you need a hard block.
+- **No recursion.** Workers cannot see `fusion_*`, `Task`, `create_thread`, `send_thread_message`, or `wait_for_threads`, and `fusion_delegate` refuses any call from a worker thread.
+- **Bounded work.** Timeouts cancel the worker turn and report it. Retries per label are capped, and a `done` report resets the count. Concurrency is capped per lead thread.
+
+## Where it runs
+
+Workers are created with the default `local` executor, which means on the same machine as the plugin: your laptop in the CLI, or the thread's orb. They therefore share the lead's checkout and see its uncommitted changes with no sync step. A Mac satellite belongs to one thread, so the sidekick cannot use the lead's Mac; keep Xcode and simulator work with the lead or ask the sidekick to start its own.
+
+## Supported by the SDK versus not
+
+| Works with the plugin API alone | Needs more infrastructure |
+| --- | --- |
+| Custom lead mode in the picker (`createAgent`, `registerAgentMode`) | Per-thread dollar cost of subscription usage: Amp does not price it |
+| Persistent child threads, parent links, cancel, wait | Model routing per tool call within one thread |
+| Per-agent model, effort, and tool lists | A hard block on Amp credits: only workspace admins can set *Block Amp-Billed Inference* |
+| Token usage per worker turn from thread messages | Sharing one Mac satellite between threads |
+| Routing check through the Amp CLI | Plugin settings UI in orbs (hence `config.json`) |
+
+## Files
+
+- `index.ts`: mode, tools, guards, ledger.
+- `lib.ts`: pure helpers. `lib.test.ts`: run `bun test` in this directory.
+- `config.json`: your settings.
+- Runtime state lives in the plugin cache directory on each machine: `sidekicks.json` (lead to sidekick thread) and `ledger.jsonl`.

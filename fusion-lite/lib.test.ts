@@ -4,20 +4,24 @@ import { historyContent, historyExamples, precedentStore } from './learning'
 import { DEFAULTS, exhaustedProviders, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage, workerProgress } from './lib'
 
 describe('worker progress', () => {
-	const url = 'https://amp.example/threads/T-worker'
 	const status = (text: string): ThreadMessage => ({ role: 'assistant', id: text, content: [
 		{ type: 'tool_use', name: 'set_thread_status', id: text, input: { status: text } },
 	] })
 
-	test('a reused worker shows only current updates, newest first, with a secondary thread link', () => {
-		const body = workerProgress('Check imports', [
+	test('a reused worker shows the current task until its first status, then only the latest update', () => {
+		const messages: ThreadMessage[] = [
 			status('Previous task'),
 			{ role: 'user', id: 2, content: [{ type: 'text', text: '[fusion:01234567]\nPrivate handoff' }] },
-			status('Reading files'), status('Running checks'),
-		], 65_000, url)
-		expect(body).toMatch(/Check imports[\s\S]*1m05s[\s\S]*Running checks[\s\S]*Reading files/)
-		expect(body).not.toMatch(/Previous task|Private handoff/)
-		expect(body).toContain(`[Open full thread](${url})`)
+		]
+		expect(workerProgress('Check imports', messages, 0)).toBe('0s · Check imports')
+		messages.push(status('Reading files'), status('Running checks'))
+		expect(workerProgress('Check imports', messages, 65_000)).toBe('1m05s · Running checks')
+	})
+
+	test('the activity fits a quick action even when the truncation point splits an emoji', () => {
+		const text = workerProgress('Check imports', [status('a'.repeat(33) + '🧪 tests')], 1000)
+		expect(text.length).toBeLessThanOrEqual(40)
+		expect(text).toBe('1s · ' + 'a'.repeat(33) + '…')
 	})
 
 	test('without a status, shows tool names without exposing arguments, results or private text', () => {
@@ -27,10 +31,9 @@ describe('worker progress', () => {
 				{ type: 'tool_use', name: 'shell_command', id: 'a', input: { command: 'private input' } },
 			] },
 			{ role: 'user', id: 2, content: [{ type: 'tool_result', toolUseID: 'a', status: 'done', output: 'private output' }] },
-		], 1_000, url)
+		], 1_000)
 		expect(body).toContain('shell command')
 		expect(body).not.toContain('private')
-		expect(workerProgress('Review changes', null, 0, url)).toContain(`[Open full thread](${url})`)
 	})
 })
 

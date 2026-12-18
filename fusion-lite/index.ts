@@ -1,7 +1,7 @@
 // @amp-agent-mode {"key":"fusion-lite","label":"Fusion Lite, GPT"}
 // @amp-agent-mode {"key":"fusion-lite-opus","label":"Fusion Lite, Claude"}
 
-import type { DecisionModel, PluginAPI, PluginThread, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
+import type { DecisionModel, PluginAPI, PluginThread, QuickAction, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { precedentStore } from './learning'
@@ -317,35 +317,58 @@ export default async function (amp: PluginAPI) {
 		}
 	}
 
+	// Amp shows five actions: three workers by default, plus details for the selected one.
+	const expanded = new Map<ThreadID, () => void>()
+
 	// Transcript titles are static. Show the actual assignment only after routing and reuse resolve.
 	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, task: string, brief: string, signal: AbortSignal) => {
 		const started = Date.now()
 		let submitted = false
 		let active = true
 		let command: Subscription | undefined
-		let button: Subscription | undefined
+		let button: QuickAction | undefined
+		let collapse: (() => void) | undefined
 		try {
 			const id = `fusion-progress-${crypto.randomUUID()}`
 			const url = new URL(`/threads/${worker.id}`, amp.system.ampURL).href
-			command = amp.registerCommand(id, { title: `Show progress: ${assignment}` }, async ctx => {
-				if (ctx.thread?.id !== lead.id) return
-				while (active) {
-					// Until the new brief lands, a reused worker's last page belongs to its previous task.
-					const messages = submitted ? await worker.messages({ full: true, from: 'end', limit: 20 }).catch(() => null) : []
-					if (!active || !await ctx.ui.confirm({
-						title: assignment,
-						message: workerProgress(task, messages, Date.now() - started, url),
-						confirmButtonText: 'Refresh',
-						skipIfUnwatched: true,
-					})) break
+			const toggle = { action: 'run-command', args: { command: id } } as const
+			const label = { ...toggle, text: assignment.slice(0, 40), icon: 'activity' } as const
+			command = amp.registerCommand(id, { title: `Toggle progress: ${assignment}` }, ctx => {
+				if (!active || ctx.thread?.id !== lead.id) return
+				if (collapse) return collapse()
+				expanded.get(lead.id)?.()
+
+				let timer: ReturnType<typeof setTimeout> | undefined
+				let link: Subscription | undefined
+				const detail = (messages: ThreadMessage[]) => ({ ...toggle, text: workerProgress(task, messages, Date.now() - started) })
+				const status = lead.createQuickAction(detail([]))
+				const hide = () => {
+					clearTimeout(timer)
+					expanded.delete(lead.id)
+					collapse = undefined
+					status.unsubscribe()
+					link?.unsubscribe()
+					if (active) button?.update(label)
+				}
+				collapse = hide
+				expanded.set(lead.id, hide)
+				const refresh = async () => {
+					const messages = submitted ? await worker.messages({ full: true, from: 'end', limit: 12 }).catch(() => []) : []
+					// The user may have switched workers or reopened this one during the read.
+					if (collapse !== hide) return
+					status.update(detail(messages))
+					timer = setTimeout(() => void refresh().catch(hide), 5000)
+				}
+				try {
+					button?.update({ ...label, icon: 'eye' })
+					link = lead.createQuickAction({ text: 'Full thread', action: 'open-url', args: { url } })
+					void refresh().catch(hide)
+				} catch (err) {
+					hide()
+					throw err
 				}
 			})
-			button = lead.createQuickAction({
-				text: assignment.slice(0, 40),
-				icon: 'activity',
-				action: 'run-command',
-				args: { command: id },
-			})
+			button = lead.createQuickAction(label)
 		} catch (err) {
 			amp.logger.log('Could not display worker progress', err)
 		}
@@ -353,6 +376,7 @@ export default async function (amp: PluginAPI) {
 			return await runTurn(worker, brief, signal, () => { submitted = true })
 		} finally {
 			active = false
+			collapse?.()
 			button?.unsubscribe()
 			command?.unsubscribe()
 		}

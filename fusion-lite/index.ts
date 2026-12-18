@@ -75,6 +75,16 @@ VERDICT: approve | changes_requested`
 const SIDEKICK_TOOL_EXCLUDES = ['Task', 'create_thread', 'send_thread_message', 'wait_for_threads', 'fusion_*', 'painter']
 const READ_ONLY_EXCLUDES = ['edit_file', 'create_file', 'apply_patch', 'undo_edit']
 
+const modelNames: Record<string, string> = {
+	'openai/gpt-6-luna': 'GPT-6 Luna',
+	'openai/gpt-6.1-terra': 'GPT-6.1 Terra',
+	'openai/gpt-6.2-sol': 'GPT-6.2 Sol',
+	'openai/gpt-6.3-astra': 'GPT-6.3 Astra',
+	'anthropic/claude-haiku-5-5': 'Claude Haiku 5.5',
+	'anthropic/claude-sonnet-5-5': 'Claude Sonnet 5.5',
+	'anthropic/claude-opus-5-5': 'Claude Opus 5.5',
+}
+
 interface LedgerEntry {
 	at: string
 	lead: ThreadID
@@ -303,6 +313,25 @@ export default async function (amp: PluginAPI) {
 			}
 		} finally {
 			signal.removeEventListener('abort', onAbort)
+		}
+	}
+
+	// Transcript titles are static. Show the actual assignment only after routing and reuse resolve.
+	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, brief: string, signal: AbortSignal) => {
+		let link: Subscription | undefined
+		try {
+			link = lead.createQuickAction({
+				text: assignment.slice(0, 40),
+				action: 'open-url',
+				args: { url: new URL(`/threads/${worker.id}`, amp.system.ampURL).href },
+			})
+		} catch (err) {
+			amp.logger.log('Could not display worker link', err)
+		}
+		try {
+			return await runTurn(worker, brief, signal)
+		} finally {
+			link?.unsubscribe()
 		}
 	}
 
@@ -634,7 +663,8 @@ export default async function (amp: PluginAPI) {
 					]
 						.filter(Boolean)
 						.join('\n\n')
-					const r = await runTurn(thread, message, ctx.signal)
+					const assignment = `${readOnly ? 'Scout' : 'Sidekick'} · ${modelNames[tier.model] ?? tier.model}`
+					const r = await runAssigned(ctx.thread, thread, assignment, message, ctx.signal)
 					const durationMs = Date.now() - passStart
 					const usage = r.usage ? formatUsage(r.usage) : null
 					if (!readOnly && !r.error && !ctx.signal.aborted) {
@@ -666,7 +696,7 @@ export default async function (amp: PluginAPI) {
 								const alternate = nearestAvailable(config.tiers, avail, tier.name)
 								if (alternate) {
 									route = `${tier.name} quota exhausted; retrying on ${alternate}`
-									out.push(`Pass 1: ${route} (thread ${thread.id})`)
+									out.push(`${assignment} · Pass 1: ${route} (thread ${thread.id})`)
 									previous = { tier: tier.name, text: 'Subscription exhausted. Check the working tree for partial work before continuing. Do not repeat completed actions.' }
 									tierName = alternate
 									attempts.set(attemptKey, ++attempt)
@@ -676,8 +706,8 @@ export default async function (amp: PluginAPI) {
 						}
 						throw new Error(
 							r.timedOut
-								? `Sidekick timed out after ${config.timeoutMinutes} minutes and was cancelled (thread ${thread.id}). Its partial work may be in the checkout; inspect it before retrying.`
-								: `Sidekick failed (thread ${thread.id}): ${r.error}. Often a subscription usage limit; open the thread to see the provider error. The next delegation re-checks routing.`,
+								? `${assignment} timed out after ${config.timeoutMinutes} minutes and was cancelled (thread ${thread.id}). Its partial work may be in the checkout; inspect it before retrying.`
+								: `${assignment} failed (thread ${thread.id}): ${r.error}. Often a subscription usage limit; open the thread to see the provider error. The next delegation re-checks routing.`,
 						)
 					}
 					const report = parseReport(r.text)
@@ -688,7 +718,7 @@ export default async function (amp: PluginAPI) {
 					queue.push({ key: r.key, tier: tier.name, model: tier.model, task: i.task, brief, report: r.text, status: report.status, verdict: judged.note, escalated: willEscalate })
 					pending.set(lead, queue)
 					out.push(
-						`Pass ${pass + 1}: ${tier.name} = ${tier.model} (${tier.effort ?? 'default effort'}) · thread ${thread.id} · ${formatDuration(durationMs)} · attempt ${attempt}`,
+						`${assignment} · Pass ${pass + 1}: ${tier.name} = ${tier.model} (${tier.effort ?? 'default effort'}) · thread ${thread.id} · ${formatDuration(durationMs)} · attempt ${attempt}`,
 						`  route: ${route}`,
 						`  thread: ${switchNote}`,
 						`  usage: ${usage ?? 'unavailable'}`,
@@ -771,16 +801,17 @@ export default async function (amp: PluginAPI) {
 				})
 				const thread = await reviewer.createThread({ parentThreadID: lead })
 				workerThreads.add(thread.id)
-				const r = await runTurn(thread, `Review ${scope?.trim() || 'the uncommitted changes in this checkout (git status, git diff)'}.\n\nIntent and acceptance criteria:\n${intent}`, ctx.signal)
+				const assignment = `Reviewer · ${modelNames[model] ?? model}`
+				const r = await runAssigned(ctx.thread, thread, assignment, `Review ${scope?.trim() || 'the uncommitted changes in this checkout (git status, git diff)'}.\n\nIntent and acceptance criteria:\n${intent}`, ctx.signal)
 				const durationMs = Date.now() - t0
 				const usage = r.usage ? formatUsage(r.usage) : null
 				if (r.error) {
 					record({ ...base, thread: thread.id, outcome: r.timedOut ? 'timeout' : 'error', escalation: null, durationMs, usage, error: r.error })
-					throw new Error(`Reviewer ${r.timedOut ? 'timed out' : 'failed'} (thread ${thread.id}): ${r.error}`)
+					throw new Error(`${assignment} ${r.timedOut ? 'timed out' : 'failed'} (thread ${thread.id}): ${r.error}`)
 				}
 				const verdict = /VERDICT:\s*(approve|changes_requested)/i.exec(r.text)?.[1]?.toLowerCase() as 'approve' | 'changes_requested' | undefined
 				record({ ...base, thread: thread.id, outcome: verdict ?? 'unknown', escalation: null, durationMs, usage })
-				return `Reviewer ${model} (${config.reviewerEffort}) · thread ${thread.id} · ${formatDuration(durationMs)}\nUsage: ${usage ?? 'unavailable'}\nVerdict: ${verdict ?? 'unknown'}\n\n${r.text.trim()}\n\nWeigh each finding yourself; do not start another review round for the same change.`
+				return `${assignment} (${config.reviewerEffort}) · thread ${thread.id} · ${formatDuration(durationMs)}\nUsage: ${usage ?? 'unavailable'}\nVerdict: ${verdict ?? 'unknown'}\n\n${r.text.trim()}\n\nWeigh each finding yourself; do not start another review round for the same change.`
 			} finally {
 				release()
 			}

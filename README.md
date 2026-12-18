@@ -41,7 +41,7 @@ Link Claude and ChatGPT in Amp's model provider settings. Jev uses Amp credits b
 
 ## Select it
 
-Open **Other Models → Your Agents** in the model picker. Choose **Fusion Lite** (`fusion-lite`) for the configured lead, Astra 6.3 by default, or **Fusion Lite · Opus** (`fusion-lite-opus`) for Opus 5.5. Both use the configured lead effort. The same modes appear in the CLI selector.
+Open **Other Models → Your Agents** in the model picker. Choose **Fusion Lite, GPT** (`fusion-lite`) for the configured lead, Astra 6.3 by default, or **Fusion Lite, Claude** (`fusion-lite-opus`) for Opus 5.5. Both use the configured lead effort. The same modes appear in the CLI selector.
 
 For a single task, ask the lead to “use Sol for this implementation” or “have Sonnet review this change.” Both tools accept a roster name via `tier`. Ask for `fusion_status` to see the current lead, quota signals and recent assignments. Persistent roster changes still use the config file.
 

@@ -321,7 +321,7 @@ export function formatDuration(ms: number): string {
 }
 
 /** Prefer the latest public status. Never show a previous assignment or raw tool data. */
-export function workerProgress(task: string, messages: ThreadMessage[], elapsed: number): string {
+export function workerProgress(role: string, task: string, messages: ThreadMessage[]): string {
 	let status = ''
 	let tool = ''
 	for (const message of messages) {
@@ -334,13 +334,16 @@ export function workerProgress(task: string, messages: ThreadMessage[], elapsed:
 			if (b.name === 'set_thread_status') {
 				if (typeof b.input.status === 'string') status = b.input.status.trim()
 			} else {
-				tool = b.name.replaceAll('_', ' ')
+				tool = b.name === 'shell_command' ? 'Running a command' : b.name === 'apply_patch' ? 'Editing files' : ''
 			}
 		}
 	}
 	const activity = (status || tool || task.trim() || 'Working').replace(/\s+/g, ' ')
-	const text = `${formatDuration(elapsed)} · ${activity}`
-	return text.length <= 40 ? text : text.slice(0, 39).replace(/[\uD800-\uDBFF]$/, '') + '…'
+	const prefix = `${role} · `
+	const limit = 40 - prefix.length
+	if (activity.length <= limit) return prefix + activity
+	const boundary = activity.lastIndexOf(' ', limit - 1)
+	return prefix + (boundary > 0 ? activity.slice(0, boundary) + '…' : 'Working')
 }
 
 export function formatUsage(u: Usage): string {

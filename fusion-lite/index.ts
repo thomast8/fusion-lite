@@ -317,38 +317,46 @@ export default async function (amp: PluginAPI) {
 		}
 	}
 
-	// Amp shows five actions: three workers by default, plus details for the selected one.
+	// Command IDs appear in Amp's tooltip. Only concurrent workers need a numbered suffix.
+	const progressCommands = new Set<string>()
 	const expanded = new Map<ThreadID, () => void>()
 
 	// Transcript titles are static. Show the actual assignment only after routing and reuse resolve.
 	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, task: string, brief: string, signal: AbortSignal) => {
 		const started = Date.now()
+		const [role, model] = assignment.split(' · ')
+		const base = `toggle-${role!.toLowerCase()}-progress`
+		let id = base
+		for (let n = 2; progressCommands.has(id); n++) id = `${base}-${n}`
+		progressCommands.add(id)
+		const shortModel = model!.replace(/^(GPT-[\d.]+ |Claude )/, '').replace(/ [\d.]+$/, '')
+		const toggle = { action: 'run-command', args: { command: id }, icon: 'activity' } as const
+		const label = () => {
+			const elapsed = formatDuration(Date.now() - started)
+			const text = `${role} · ${shortModel} · ${elapsed}`
+			return { ...toggle, text: text.length <= 40 ? text : `${role} · ${elapsed}` }
+		}
 		let submitted = false
 		let active = true
 		let command: Subscription | undefined
 		let button: QuickAction | undefined
 		let collapse: (() => void) | undefined
+		let clock: ReturnType<typeof setInterval> | undefined
 		try {
-			const id = `fusion-progress-${crypto.randomUUID()}`
 			const url = new URL(`/threads/${worker.id}`, amp.system.ampURL).href
-			const toggle = { action: 'run-command', args: { command: id } } as const
-			const label = { ...toggle, text: assignment.slice(0, 40), icon: 'activity' } as const
 			command = amp.registerCommand(id, { title: `Toggle progress: ${assignment}` }, ctx => {
 				if (!active || ctx.thread?.id !== lead.id) return
 				if (collapse) return collapse()
 				expanded.get(lead.id)?.()
 
 				let timer: ReturnType<typeof setTimeout> | undefined
-				let link: Subscription | undefined
-				const detail = (messages: ThreadMessage[]) => ({ ...toggle, text: workerProgress(task, messages, Date.now() - started) })
-				const status = lead.createQuickAction(detail([]))
+				const link = lead.createQuickAction({ text: 'Full thread', action: 'open-url', args: { url } })
 				const hide = () => {
 					clearTimeout(timer)
 					expanded.delete(lead.id)
 					collapse = undefined
-					status.unsubscribe()
-					link?.unsubscribe()
-					if (active) button?.update(label)
+					link.unsubscribe()
+					if (active) button?.update(label())
 				}
 				collapse = hide
 				expanded.set(lead.id, hide)
@@ -356,19 +364,15 @@ export default async function (amp: PluginAPI) {
 					const messages = submitted ? await worker.messages({ full: true, from: 'end', limit: 12 }).catch(() => []) : []
 					// The user may have switched workers or reopened this one during the read.
 					if (collapse !== hide) return
-					status.update(detail(messages))
+					button?.update({ ...toggle, text: workerProgress(role!, task, messages) })
 					timer = setTimeout(() => void refresh().catch(hide), 5000)
 				}
-				try {
-					button?.update({ ...label, icon: 'eye' })
-					link = lead.createQuickAction({ text: 'Full thread', action: 'open-url', args: { url } })
-					void refresh().catch(hide)
-				} catch (err) {
-					hide()
-					throw err
-				}
+				void refresh().catch(hide)
 			})
-			button = lead.createQuickAction(label)
+			button = lead.createQuickAction(label())
+			clock = setInterval(() => {
+				if (!collapse) button?.update(label())
+			}, 5000)
 		} catch (err) {
 			amp.logger.log('Could not display worker progress', err)
 		}
@@ -376,6 +380,8 @@ export default async function (amp: PluginAPI) {
 			return await runTurn(worker, brief, signal, () => { submitted = true })
 		} finally {
 			active = false
+			clearInterval(clock)
+			progressCommands.delete(id)
 			collapse?.()
 			button?.unsubscribe()
 			command?.unsubscribe()

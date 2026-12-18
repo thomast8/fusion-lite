@@ -13,27 +13,27 @@ describe('worker progress', () => {
 			status('Previous task'),
 			{ role: 'user', id: 2, content: [{ type: 'text', text: '[fusion:01234567]\nPrivate handoff' }] },
 		]
-		expect(workerProgress('Check imports', messages, 0)).toBe('0s · Check imports')
+		expect(workerProgress('Scout', 'Check imports', messages)).toBe('Scout · Check imports')
 		messages.push(status('Reading files'), status('Running checks'))
-		expect(workerProgress('Check imports', messages, 65_000)).toBe('1m05s · Running checks')
+		expect(workerProgress('Scout', 'Check imports', messages)).toBe('Scout · Running checks')
 	})
 
-	test('the activity fits a quick action even when the truncation point splits an emoji', () => {
-		const text = workerProgress('Check imports', [status('a'.repeat(33) + '🧪 tests')], 1000)
-		expect(text.length).toBeLessThanOrEqual(40)
-		expect(text).toBe('1s · ' + 'a'.repeat(33) + '…')
+	test('keeps whole words within the button limit', () => {
+		const messages = [status('Running worker formatting tests')]
+		expect(workerProgress('Scout', '', messages)).toBe('Scout · Running worker formatting tests')
+		expect(workerProgress('Reviewer', '', messages)).toBe('Reviewer · Running worker formatting…')
+		expect(workerProgress('Sidekick', 'a'.repeat(40), [])).toBe('Sidekick · Working')
 	})
 
-	test('without a status, shows tool names without exposing arguments, results or private text', () => {
-		const body = workerProgress('Review changes', [
+	test('describes activity without exposing tool syntax, arguments, results or private text', () => {
+		const body = workerProgress('Reviewer', 'Review changes', [
 			{ role: 'assistant', id: 1, content: [
 				{ type: 'thinking', thinking: 'private thoughts' },
 				{ type: 'tool_use', name: 'shell_command', id: 'a', input: { command: 'private input' } },
 			] },
 			{ role: 'user', id: 2, content: [{ type: 'tool_result', toolUseID: 'a', status: 'done', output: 'private output' }] },
-		], 1_000)
-		expect(body).toContain('shell command')
-		expect(body).not.toContain('private')
+		])
+		expect(body).toBe('Reviewer · Running a command')
 	})
 })
 

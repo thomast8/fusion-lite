@@ -2,6 +2,8 @@
 
 A two-model coding mode for Amp, after Cognition's Devin Fusion idea. A frontier **lead** plans, decides, reviews, and accepts. A cheaper **sidekick** explores, implements, writes tests, and runs builds in its own persistent child thread.
 
+Tap a **Sidekick**, **Scout** or **Reviewer** button above the composer to check its task, elapsed time and recent activity without leaving Amp. Choose **Refresh** for the latest snapshot or **Open full thread** for the conversation. Each button disappears when its worker finishes.
+
 Read the [experiment results](EXPERIMENTS.md) for the routing comparison, subscription runs, and the cross-Orb memory failure and fix.
 
 | Role | Default | Billed through |

@@ -33,6 +33,7 @@ import {
 	type Routing,
 	routingBlocker,
 	sumUsage,
+	workerProgress,
 } from './lib'
 
 export const description =
@@ -292,7 +293,7 @@ export default async function (amp: PluginAPI) {
 		return done()
 	}
 
-	const runTurn = async (thread: PluginThread, brief: string, signal: AbortSignal) => {
+	const runTurn = async (thread: PluginThread, brief: string, signal: AbortSignal, onSubmitted?: () => void) => {
 		const marker = `[fusion:${crypto.randomUUID().slice(0, 8)}]`
 		const onAbort = () => void thread.cancel().catch(() => {})
 		signal.addEventListener('abort', onAbort, { once: true })
@@ -300,7 +301,7 @@ export default async function (amp: PluginAPI) {
 			try {
 				const [reply] = await Promise.all([
 					thread.waitForResponse({ timeoutMs: config.timeoutMinutes * 60_000 }),
-					thread.appendUserMessage({ type: 'user-message', content: `${marker}\n${brief}` }),
+					thread.appendUserMessage({ type: 'user-message', content: `${marker}\n${brief}` }).then(onSubmitted),
 				])
 				const u = await turnUsage(thread, marker).catch(() => null)
 				return { key: marker.slice(8, 16), text: textOf(reply), usage: u?.usage ?? null, lastContext: u?.lastContext ?? 0, timedOut: false, error: null }
@@ -317,21 +318,43 @@ export default async function (amp: PluginAPI) {
 	}
 
 	// Transcript titles are static. Show the actual assignment only after routing and reuse resolve.
-	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, brief: string, signal: AbortSignal) => {
-		let link: Subscription | undefined
+	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, task: string, brief: string, signal: AbortSignal) => {
+		const started = Date.now()
+		let submitted = false
+		let active = true
+		let command: Subscription | undefined
+		let button: Subscription | undefined
 		try {
-			link = lead.createQuickAction({
+			const id = `fusion-progress-${crypto.randomUUID()}`
+			const url = new URL(`/threads/${worker.id}`, amp.system.ampURL).href
+			command = amp.registerCommand(id, { title: `Show progress: ${assignment}` }, async ctx => {
+				if (ctx.thread?.id !== lead.id) return
+				while (active) {
+					// Until the new brief lands, a reused worker's last page belongs to its previous task.
+					const messages = submitted ? await worker.messages({ full: true, from: 'end', limit: 20 }).catch(() => null) : []
+					if (!active || !await ctx.ui.confirm({
+						title: assignment,
+						message: workerProgress(task, messages, Date.now() - started, url),
+						confirmButtonText: 'Refresh',
+						skipIfUnwatched: true,
+					})) break
+				}
+			})
+			button = lead.createQuickAction({
 				text: assignment.slice(0, 40),
-				action: 'open-url',
-				args: { url: new URL(`/threads/${worker.id}`, amp.system.ampURL).href },
+				icon: 'activity',
+				action: 'run-command',
+				args: { command: id },
 			})
 		} catch (err) {
-			amp.logger.log('Could not display worker link', err)
+			amp.logger.log('Could not display worker progress', err)
 		}
 		try {
-			return await runTurn(worker, brief, signal)
+			return await runTurn(worker, brief, signal, () => { submitted = true })
 		} finally {
-			link?.unsubscribe()
+			active = false
+			button?.unsubscribe()
+			command?.unsubscribe()
 		}
 	}
 
@@ -664,7 +687,7 @@ export default async function (amp: PluginAPI) {
 						.filter(Boolean)
 						.join('\n\n')
 					const assignment = `${readOnly ? 'Scout' : 'Sidekick'} · ${modelNames[tier.model] ?? tier.model}`
-					const r = await runAssigned(ctx.thread, thread, assignment, message, ctx.signal)
+					const r = await runAssigned(ctx.thread, thread, assignment, i.task, message, ctx.signal)
 					const durationMs = Date.now() - passStart
 					const usage = r.usage ? formatUsage(r.usage) : null
 					if (!readOnly && !r.error && !ctx.signal.aborted) {
@@ -802,7 +825,7 @@ export default async function (amp: PluginAPI) {
 				const thread = await reviewer.createThread({ parentThreadID: lead })
 				workerThreads.add(thread.id)
 				const assignment = `Reviewer · ${modelNames[model] ?? model}`
-				const r = await runAssigned(ctx.thread, thread, assignment, `Review ${scope?.trim() || 'the uncommitted changes in this checkout (git status, git diff)'}.\n\nIntent and acceptance criteria:\n${intent}`, ctx.signal)
+				const r = await runAssigned(ctx.thread, thread, assignment, intent, `Review ${scope?.trim() || 'the uncommitted changes in this checkout (git status, git diff)'}.\n\nIntent and acceptance criteria:\n${intent}`, ctx.signal)
 				const durationMs = Date.now() - t0
 				const usage = r.usage ? formatUsage(r.usage) : null
 				if (r.error) {

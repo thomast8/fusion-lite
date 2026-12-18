@@ -1,4 +1,5 @@
 // Pure helpers for Fusion Lite. No Amp runtime imports, so they are unit-testable with `bun test`.
+import type { ThreadMessage } from '@ampcode/plugin'
 
 export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'] as const
 export type Effort = (typeof EFFORTS)[number]
@@ -317,6 +318,37 @@ export function routingBlocker(r: Routing, allowPaidFallback: boolean): string |
 export function formatDuration(ms: number): string {
 	const s = Math.round(ms / 1000)
 	return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
+}
+
+/** Only public status updates and tool names from the current assignment, newest first. */
+export function workerProgress(task: string, messages: ThreadMessage[] | null, elapsed: number, url: string): string {
+	const plain = (s: string, limit: number) => {
+		const line = s.replace(/\s+/g, ' ').trim()
+		return (line.length > limit ? line.slice(0, limit) + '…' : line).replace(/[\\`*\[\]<>~|]/g, '\\$&')
+	}
+	const updates: string[] = []
+	const tools = new Set<string>()
+	for (const message of messages ?? []) {
+		// A reused worker can still have earlier assignments in its last page of messages.
+		if (message.role === 'user' && message.content.some(b => b.type === 'text' && b.text.startsWith('[fusion:'))) {
+			updates.length = 0
+			tools.clear()
+		}
+		if (message.role !== 'assistant') continue
+		for (const b of message.content) {
+			if (b.type !== 'tool_use') continue
+			if (b.name === 'set_thread_status') {
+				const status = b.input.status
+				if (typeof status === 'string' && status.trim()) updates.push(plain(status, 120))
+			} else {
+				tools.add(plain(b.name.replaceAll('_', ' '), 45))
+			}
+		}
+	}
+	const activity = updates.length ? updates.slice(-3).reverse().map(s => `- ${s}`).join('\n')
+		: tools.size ? `Tools used: ${[...tools].slice(-3).join(', ')}`
+		: messages ? 'Waiting for the first update.' : 'Recent activity is unavailable.'
+	return `**Task** · ${plain(task, 240)}\n\n**Recent activity** · ${formatDuration(elapsed)} elapsed\n\n${activity}\n\n[Open full thread](${url})`
 }
 
 export function formatUsage(u: Usage): string {

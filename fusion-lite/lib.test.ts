@@ -1,7 +1,38 @@
 import { describe, expect, test } from 'bun:test'
-import type { PluginAPI, PluginTools } from '@ampcode/plugin'
+import type { PluginAPI, PluginTools, ThreadMessage } from '@ampcode/plugin'
 import { historyContent, historyExamples, precedentStore } from './learning'
-import { DEFAULTS, exhaustedProviders, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage } from './lib'
+import { DEFAULTS, exhaustedProviders, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage, workerProgress } from './lib'
+
+describe('worker progress', () => {
+	const url = 'https://amp.example/threads/T-worker'
+	const status = (text: string): ThreadMessage => ({ role: 'assistant', id: text, content: [
+		{ type: 'tool_use', name: 'set_thread_status', id: text, input: { status: text } },
+	] })
+
+	test('a reused worker shows only current updates, newest first, with a secondary thread link', () => {
+		const body = workerProgress('Check imports', [
+			status('Previous task'),
+			{ role: 'user', id: 2, content: [{ type: 'text', text: '[fusion:01234567]\nPrivate handoff' }] },
+			status('Reading files'), status('Running checks'),
+		], 65_000, url)
+		expect(body).toMatch(/Check imports[\s\S]*1m05s[\s\S]*Running checks[\s\S]*Reading files/)
+		expect(body).not.toMatch(/Previous task|Private handoff/)
+		expect(body).toContain(`[Open full thread](${url})`)
+	})
+
+	test('without a status, shows tool names without exposing arguments, results or private text', () => {
+		const body = workerProgress('Review changes', [
+			{ role: 'assistant', id: 1, content: [
+				{ type: 'thinking', thinking: 'private thoughts' },
+				{ type: 'tool_use', name: 'shell_command', id: 'a', input: { command: 'private input' } },
+			] },
+			{ role: 'user', id: 2, content: [{ type: 'tool_result', toolUseID: 'a', status: 'done', output: 'private output' }] },
+		], 1_000, url)
+		expect(body).toContain('shell command')
+		expect(body).not.toContain('private')
+		expect(workerProgress('Review changes', null, 0, url)).toContain(`[Open full thread](${url})`)
+	})
+})
 
 // Shape copied from real `amp config model-providers check-access` output (trimmed).
 const chatgpt = JSON.stringify({

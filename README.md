@@ -2,6 +2,8 @@
 
 A two-model coding mode for Amp, after Cognition's Devin Fusion idea. A frontier **lead** plans, decides, reviews, and accepts. A cheaper **sidekick** explores, implements, writes tests, and runs builds in its own persistent child thread.
 
+Read the [experiment results](EXPERIMENTS.md) for the routing comparison, subscription runs, and the cross-Orb memory failure and fix.
+
 | Role | Default | Billed through |
 | --- | --- | --- |
 | Lead | `openai/gpt-6.3-astra`, effort `high` | ChatGPT subscription |

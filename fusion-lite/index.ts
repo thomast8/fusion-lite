@@ -397,7 +397,7 @@ export default async function (amp: PluginAPI) {
 	})
 
 	/** On each brief: the cheapest tier likely to succeed, and whether the lead should keep the task. */
-	const classifyBrief = async (lead: ThreadID, brief: string, avail: Set<string>, tools: Parameters<typeof examplesFor>[0]) => {
+	const classifyBrief = async (lead: ThreadID, brief: string, reason: string, avail: Set<string>, tools: Parameters<typeof examplesFor>[0]) => {
 		const fallback = nearestAvailable(config.tiers, avail, config.defaultTier)!
 		const choices = config.tiers.filter((t) => avail.has(t.name))
 		if (config.decisionModel === 'none') return { tier: fallback, keep: 0, route: 'default tier (decision model off)' }
@@ -407,18 +407,20 @@ export default async function (amp: PluginAPI) {
 			const r = await amp.ai.decide({
 				threadID: lead,
 				model: config.decisionModel as DecisionModel,
-				state: precs.length
-					? { brief: clip(brief, 15_000), pastSimilarTasks: precs.map(e => ({ id: e.key, brief: e.brief, tier: e.tier, model: e.model, outcome: e.outcome, modelFit: e.fit, userHadToSteer: e.steered })) }
-					: clip(brief, 20_000),
+				state: {
+					delegationReason: clip(reason, 500),
+					brief: clip(brief, precs.length ? 15_000 : 20_000),
+					...(precs.length ? { pastSimilarTasks: precs.map(e => ({ id: e.key, brief: e.brief, tier: e.tier, model: e.model, outcome: e.outcome, modelFit: e.fit, userHadToSteer: e.steered })) } : {}),
+				},
 				questions: {
 					tier: {
 						type: 'choice',
-						instructions: 'Pick the sidekick best suited to complete this coding task correctly on the first try. Use strengths and similar outcomes to judge fit: avoid models that were too weak and step down from overkill. When models fit equally well, prefer the higher indicative speed rating (10 is fastest). If ratings tie or are missing, prefer the earlier tier.',
+						instructions: 'Choose the least costly tier likely to finish correctly on the first try. Judge what the worker must still figure out separately from how much it must implement. A fixed spec, working reference and parity tests reduce uncertainty even across many files. Match execution volume to a capable implementer. Reserve deep reasoning for unresolved technical problems, even in one file. Use similar outcomes to avoid underpowered or excessive choices. Break equal-fit ties by higher speed (10 fastest), then earlier tier.',
 						criteria: Object.fromEntries(choices.map((t) => [t.name, `${t.use || t.model}${t.speed === undefined ? '' : ` Indicative speed: ${t.speed}/10.`}`])),
 					},
 					keep: {
 						type: 'noul',
-						instructions: 'This task needs frontier-level judgment that a cheaper model should not attempt: unresolved ambiguity in what to build, an architecture or product decision, or subtle reasoning that running code cannot check.',
+						instructions: 'The lead must resolve an open product or architecture decision, conflicting requirements, or a correctness judgment the worker cannot verify. A long implementation or a difficult diagnosis with a testable outcome can be delegated.',
 					},
 				},
 			})
@@ -535,7 +537,7 @@ export default async function (amp: PluginAPI) {
 					tierName = i.tier
 					route = 'lead override'
 				} else {
-					const c = await classifyBrief(lead, brief, avail, ctx.tools)
+					const c = await classifyBrief(lead, brief, i.reason, avail, ctx.tools)
 					if (c.keep >= 0.7) {
 						record({ ...base(), model: config.leadModel, effort: config.leadEffort, thread: null, outcome: 'kept', escalation: null, durationMs: Date.now() - t0, usage: null, route: c.route })
 						return `Router: keep this task yourself (${c.route}). It looks like it needs frontier judgment. Nothing was delegated. To delegate anyway, call again with tier set.`

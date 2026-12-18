@@ -30,13 +30,13 @@
 			"name": "sol",
 			"model": "openai/gpt-6.2-sol",
 			"speed": 7,
-			"use": "Strong, efficient coder for well-scoped hard work: multi-file changes, tricky bugs, performance, concurrency. Can stop at the first roadblock, so it needs clear instructions."
+			"use": "Large, well-specified implementation across files or modules: ports from a working reference, migrations, refactors and integration with clear tests. Also handles scoped concurrency and performance fixes."
 		},
 		{
 			"name": "astra",
 			"model": "openai/gpt-6.3-astra",
 			"speed": 3,
-			"use": "Highest coding benchmark scores. Complex long-horizon implementation, hard debugging, large refactors, ambitious multi-module work. Heavy on quota."
+			"use": "Reserve for deep technical reasoning: infer an unknown failure mechanism, reconcile interacting invariants or derive a novel algorithm. Heavy on quota. File count, many steps or a large port alone do not qualify."
 		}
 	],
 	"defaultTier": "terra",

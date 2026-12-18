@@ -17,7 +17,7 @@ Each roster entry carries a `use` description of its strengths, drawn from Amp's
 
 Fusion Lite does not force a handoff. The lead decides per step whether to do work itself or call `fusion_delegate`, and a decision model routes each delegation, in the spirit of Devin Fusion's mid-session classifiers:
 
-- **On each brief**, Jev picks the best fit for the task, or advises the lead to keep it when it needs frontier judgment (at 70% or more). The lead can override with `tier`.
+- **On each brief**, Jev reads the lead's reason for delegating alongside the task and checks what the worker still needs to figure out. A large port with a working reference and parity tests favors Sol. A race with an unknown cause can justify Astra even in one file. Jev advises the lead to keep unresolved product or architecture decisions at a keep score of 70% or more. The lead can override with `tier`.
 - **On each report**, Jev decides to accept, escalate, or reclaim. Below 50% confidence it defers to the sidekick's own STATUS line. `escalate` retries once on the next tier within the same call, passing along the earlier report; `reclaim` hands the task back to the lead.
 - **Switch points.** Changing a thread's model loses its prompt cache, so the sidekick moves to a fresh thread only when that is cheap or worth it: when its context reaches `switchContextTokens` (plugin-side compaction), when its cache has gone cold after `cacheColdMinutes` idle, or when escalating. The old sidekick writes a handoff summary for the new one. A downgrade waits until the cache is cold.
 

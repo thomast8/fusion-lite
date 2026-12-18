@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { DEFAULTS, decodeLabel, encodeLabel, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage } from './lib'
+import type { PluginAPI, PluginTools } from '@ampcode/plugin'
+import { historyContent, historyExamples, precedentStore } from './learning'
+import { DEFAULTS, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage } from './lib'
 
 // Shape copied from real `amp config model-providers check-access` output (trimmed).
 const chatgpt = JSON.stringify({
@@ -89,6 +91,13 @@ describe('tiers config', () => {
 		expect(resolveConfig({ fusionLite: { tiers: [{ name: 'a', model: 'x/a', effort: 'low' }, { name: 'a', model: 'x/b', effort: 'low' }] } }).config.tiers).toEqual(DEFAULTS.tiers)
 		expect(resolveConfig({ fusionLite: { tiers: [{ name: 'a', model: 'x/a', effort: 'fast' }] } }).config.tiers).toEqual(DEFAULTS.tiers)
 	})
+
+	test('only integer speed ratings from 1 to 10 reach the router config', () => {
+		const tiers = [1, 10, 0, 11, 5.5, '7', undefined].map((speed, i) => ({ name: i ? `test-${i}` : 'terra', model: `test/model-${i}`, speed }))
+		const { config, warnings } = resolveConfig({ fusionLite: { tiers } })
+		expect(config.tiers.map((t) => [t.model, t.speed])).toEqual(tiers.map((t, i) => [t.model, i < 2 ? t.speed : undefined]))
+		expect(warnings).toHaveLength(4)
+	})
 })
 
 describe('planSwitch', () => {
@@ -146,17 +155,40 @@ describe('availability', () => {
 })
 
 describe('learning', () => {
-	test('labels round-trip, including the steered flag, and stay within the 32-character limit', () => {
-		const e = { key: '0ca4766c', tier: 'sonnet', outcome: 'partial' as const, fit: 'too_weak' as const, steered: true }
-		const l = encodeLabel(e)!
-		expect(l).toBe('fl-0ca4766c-sonnet-pwx')
-		expect(decodeLabel(l)).toEqual(e)
-		expect(encodeLabel({ ...e, tier: 'a-very-long-custom-tier-name' })).toBeNull()
-		expect(decodeLabel('fusion-lite')).toBeNull()
+	test('a corrected outcome replaces the same stored record without changing its task', () => {
+		const e = { key: '0ca4766c', tier: 'sonnet', model: 'anthropic/claude-sonnet-5-5', brief: 'Fix `merge()`\n```test``` output', outcome: 'success' as const, fit: 'right' as const, steered: false, at: '2026-12-18' }
+		const other = { ...e, key: 'c7d94a3e' }
+		const first = historyExamples(historyContent([], [e, other]))
+		expect(first).toEqual([e, other])
+		const corrected = { ...e, outcome: 'partial' as const, steered: true }
+		expect(historyExamples(historyContent(first, [corrected]))).toEqual([corrected, other])
+	})
+
+	test('a formerly private source is skipped even if search still returns it', async () => {
+		const row = { key: '0ca4766c', tier: 'luna', model: 'openai/gpt-6-luna', brief: 'Verify interval overlap', outcome: 'success' as const, fit: 'right' as const, steered: false, at: '2026-12-18' }
+		const source = 'T-source'
+		const amp = {
+			$: async () => ({ exitCode: 128, stderr: 'not a git repository' }),
+			system: { user: { id: 'user' }, workspaceRoot: null },
+			threads: { get: () => ({ labels: async () => ['fl-a-12345678-1234-4234', 'fl-b--8234-123456789abc'] }) },
+		} as unknown as PluginAPI
+		let whoCanOpen = 'same as the thread: only the thread owner'
+		const tools: PluginTools = { call: async (name, input) => {
+			if (name === 'get_thread_status') return { metadata: { viewerOwnsThread: true, visibility: 'private', sharedUserIDs: [] } }
+			if (name === 'find_thread') return { threads: [{ id: source }] }
+			if (name === 'artifact' && input.artifact_id === '12345678-1234-4234-8234-123456789abc') {
+				return { thread_id: source, who_can_open: whoCanOpen, content: historyContent([], [row]) }
+			}
+			throw new Error(`Unexpected tool: ${name}`)
+		} }
+		const store = precedentStore(amp)
+		expect(await store.read(tools, 'T-reader')).toEqual([row])
+		whoCanOpen = 'anyone with the link'
+		expect(await store.read(tools, 'T-reader')).toEqual([])
 	})
 
 	test('precedents rank by shared vocabulary and drop unrelated tasks', () => {
-		const mk = (key: string, brief: string) => ({ key, brief, tier: 'terra', outcome: 'success' as const, fit: 'right' as const, steered: false, at: '' })
+		const mk = (key: string, brief: string) => ({ key, brief, tier: 'terra', model: 'openai/gpt-6.1-terra', outcome: 'success' as const, fit: 'right' as const, steered: false, at: '' })
 		const data = [mk('1', 'Fix flaky websocket reconnect race in client.ts'), mk('2', 'Rename sub to subtract in math.ts'), mk('3', 'Update README wording')]
 		const got = precedents('Investigate websocket reconnect race condition', data)
 		expect(got.map((e) => e.key)).toEqual(['1'])

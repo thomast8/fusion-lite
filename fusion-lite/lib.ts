@@ -10,6 +10,8 @@ export interface Tier {
 	effort?: Effort
 	/** What this tier is good for; the decision model reads it when picking a tier. */
 	use: string
+	/** Indicative speed on a 1–10 scale, with 10 fastest. */
+	speed?: number
 	/**
 	 * Whether this model may challenge the lead's plan. Cognition found pushback helps with strong
 	 * sidekicks and hurts with weak ones, which should follow a prescriptive brief and report doubts.
@@ -47,12 +49,12 @@ export const DEFAULTS: FusionConfig = {
 	// Latest frontier models only, weakest first. Strengths come from Amp's model guidance and public
 	// evaluations (Ramp SWE-Bench v2, Vals Terminal-Bench 4.1, Dec 2026). Opus 5.5 is the lead, so it is not listed; Fable 5.2 is left out because Claude subscriptions do not serve it.
 	tiers: [
-		{ name: 'luna', model: 'openai/gpt-6-luna', use: 'Cheapest and fastest. Only trivial single-step work: one small well-specified edit, a lookup, or running one command and reporting its output. Weak at multi-step terminal work.', pushback: false },
-		{ name: 'haiku', model: 'anthropic/claude-haiku-5-5', use: 'Very fast. Codebase search and exploration, reading and summarizing code, small well-defined fixes. Falls behind on long multi-step tasks. Uses the Claude quota shared with the lead.', pushback: false },
-		{ name: 'terra', model: 'openai/gpt-6.1-terra', use: 'Scoped implementation in a few files, boilerplate, routine refactors, writing tests, running builds, quick checks. Reasons little, so harder multi-file work belongs higher.', pushback: true },
-		{ name: 'sonnet', model: 'anthropic/claude-sonnet-5-5', use: 'Everyday features, bug fixes and tests when clearly described; good front-end and UI work; strong on terminal-heavy tasks. Token-hungry and uses the Claude quota shared with the lead.', pushback: true },
-		{ name: 'sol', model: 'openai/gpt-6.2-sol', use: 'Strong, efficient coder for well-scoped hard work: multi-file changes, tricky bugs, performance, concurrency. Can stop at the first roadblock, so it needs clear instructions.', pushback: true },
-		{ name: 'astra', model: 'openai/gpt-6.3-astra', use: 'Highest coding benchmark scores. Complex long-horizon implementation, hard debugging, large refactors, ambitious multi-module work. Heavy on quota.', pushback: true },
+		{ name: 'luna', model: 'openai/gpt-6-luna', speed: 10, use: 'Cheapest and fastest. Only trivial single-step work: one small well-specified edit, a lookup, or running one command and reporting its output. Weak at multi-step terminal work.', pushback: false },
+		{ name: 'haiku', model: 'anthropic/claude-haiku-5-5', speed: 9, use: 'Very fast. Codebase search and exploration, reading and summarizing code, small well-defined fixes. Falls behind on long multi-step tasks. Uses the Claude quota shared with the lead.', pushback: false },
+		{ name: 'terra', model: 'openai/gpt-6.1-terra', speed: 8, use: 'Scoped implementation in a few files, boilerplate, routine refactors, writing tests, running builds, quick checks. Reasons little, so harder multi-file work belongs higher.', pushback: true },
+		{ name: 'sonnet', model: 'anthropic/claude-sonnet-5-5', speed: 6, use: 'Everyday features, bug fixes and tests when clearly described; good front-end and UI work; strong on terminal-heavy tasks. Token-hungry and uses the Claude quota shared with the lead.', pushback: true },
+		{ name: 'sol', model: 'openai/gpt-6.2-sol', speed: 7, use: 'Strong, efficient coder for well-scoped hard work: multi-file changes, tricky bugs, performance, concurrency. Can stop at the first roadblock, so it needs clear instructions.', pushback: true },
+		{ name: 'astra', model: 'openai/gpt-6.3-astra', speed: 3, use: 'Highest coding benchmark scores. Complex long-horizon implementation, hard debugging, large refactors, ambitious multi-module work. Heavy on quota.', pushback: true },
 	],
 	defaultTier: 'terra',
 	decisionModel: 'typesafe/jev',
@@ -89,7 +91,11 @@ export function resolveConfig(raw: Record<string, unknown> | undefined): { confi
 						(t.effort === undefined || t.effort === 'default' || (EFFORTS as readonly string[]).includes(t.effort)),
 				) &&
 				new Set(value.map((t: any) => t.name)).size === value.length
-			if (ok) config.tiers = (value as any[]).map((t) => ({ name: t.name, model: t.model, effort: (EFFORTS as readonly string[]).includes(t.effort) ? t.effort : undefined, use: typeof t.use === 'string' ? t.use : '', pushback: t.pushback !== false }))
+			if (ok) config.tiers = value.map((t) => {
+				const speed = Number.isInteger(t.speed) && t.speed >= 1 && t.speed <= 10 ? t.speed : undefined
+				if (t.speed !== undefined && speed === undefined) warnings.push(`${PREFIX}tiers.${t.name}.speed must be an integer from 1 to 10; ignoring rating`)
+				return { name: t.name, model: t.model, effort: (EFFORTS as readonly string[]).includes(t.effort) ? t.effort : undefined, use: typeof t.use === 'string' ? t.use : '', pushback: t.pushback !== false, speed }
+			})
 			else warnings.push(`${PREFIX}tiers must be a non-empty list of {name, model, effort?, use} with unique names; using defaults`)
 		} else if (key === 'defaultTier') {
 			if (typeof value === 'string') config.defaultTier = value
@@ -316,29 +322,13 @@ export interface Example {
 	/** The delegation's marker ID: 8 hex digits, also in the sidekick thread's brief. */
 	key: string
 	tier: string
+	model: string
 	outcome: Outcome
 	fit: TierFit
 	/** The user corrected or redirected the result in their next message. */
 	steered: boolean
 	brief: string
 	at: string
-}
-
-const OUT_CODE = { success: 's', partial: 'p', failed: 'f' } as const
-const FIT_CODE = { too_weak: 'w', right: 'r', overkill: 'o' } as const
-
-/** A thread label that stores one example's outcome on its sidekick thread, or null if too long. */
-export function encodeLabel(e: Pick<Example, 'key' | 'tier' | 'outcome' | 'fit' | 'steered'>): string | null {
-	const label = `fl-${e.key}-${e.tier.toLowerCase()}-${OUT_CODE[e.outcome]}${FIT_CODE[e.fit]}${e.steered ? 'x' : ''}`
-	return label.length <= 32 && /^[a-z0-9][a-z0-9-]*$/.test(label) ? label : null
-}
-
-export function decodeLabel(label: string): Pick<Example, 'key' | 'tier' | 'outcome' | 'fit' | 'steered'> | null {
-	const m = /^fl-([0-9a-f]{8})-([a-z0-9-]+)-([spf])([wro])(x?)$/.exec(label)
-	if (!m) return null
-	const outcome = (Object.keys(OUT_CODE) as Outcome[]).find((k) => OUT_CODE[k] === m[3])!
-	const fit = (Object.keys(FIT_CODE) as TierFit[]).find((k) => FIT_CODE[k] === m[4])!
-	return { key: m[1]!, tier: m[2]!, outcome, fit, steered: m[5] === 'x' }
 }
 
 const STOP = new Set('the and for with this that from into only when then than not are was were has have but all any can you your its use add run make file files test tests task'.split(' '))

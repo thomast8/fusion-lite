@@ -3,6 +3,7 @@
 import type { Agent, DecisionModel, PluginAPI, PluginThread, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { precedentStore } from './learning'
 import {
 	buildBrief,
 	type DelegateInput,
@@ -17,8 +18,6 @@ import {
 	ruleVerdict,
 	type Tier,
 	tierIndex,
-	decodeLabel,
-	encodeLabel,
 	type Example,
 	type Outcome,
 	precedents,
@@ -303,68 +302,35 @@ export default async function (amp: PluginAPI) {
 	const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s)
 	const pct = (p: number) => `${Math.round(p * 100)}%`
 
-	// ---- Learning: outcomes per delegation, stored as labels on the sidekick threads -------------
-	// Labels live on Amp's server, so the dataset survives orbs and machines. examples.jsonl is a cache.
-
-	const examplesFile = join(cacheDir, 'examples.jsonl')
-	const examples = new Map<string, Example>()
-	try {
-		for (const line of readFileSync(examplesFile, 'utf8').split('\n')) if (line) { const e = JSON.parse(line) as Example; examples.set(e.key, e) }
-	} catch {}
-	const saveExample = (e: Example) => {
-		examples.set(e.key, e)
-		try { appendFileSync(examplesFile, JSON.stringify(e) + '\n') } catch {}
+	// ---- Learning: a per-lead local cache and private routing histories --------------------------
+	const store = precedentStore(amp)
+	const localExamples = (lead: ThreadID): Example[] => {
+		try { return JSON.parse(readFileSync(join(cacheDir, `examples-${lead}.json`), 'utf8')) as Example[] }
+		catch { return [] }
 	}
-	const scannedThreads = new Set<string>()
-	let lastSync = 0
-	/** Pull examples labeled in other orbs or machines. At most every 30 minutes. */
-	const syncExamples = async (tools: { call(name: string, input: Record<string, unknown>): Promise<unknown> }) => {
-		if (Date.now() - lastSync < 30 * 60_000) return
-		lastSync = Date.now()
-		try {
-			const res = (await tools.call('find_thread', { query: 'label:fl-example', limit: 100 })) as { threads?: { id: ThreadID }[] }
-			for (const { id } of res.threads ?? []) {
-				if (scannedThreads.has(id)) continue
-				const t = amp.threads.get(id)
-				const found = (await t.labels()).map(decodeLabel).filter((x) => x && !examples.has(x.key))
-				if (found.length) {
-					const briefs = new Map<string, string>()
-					for (let offset = 0; offset < 200 && briefs.size < found.length; offset += 20) {
-						const page = await t.messages({ full: true, from: 'start', offset, limit: 20, roles: ['user'] })
-						if (!page.length) break
-						for (const m of page) { const k = /\[fusion:([0-9a-f]{8})\]/.exec(textOf(m)); if (k) briefs.set(k[1]!, textOf(m)) }
-					}
-					for (const x of found) saveExample({ ...x!, brief: clip(briefs.get(x!.key) ?? '', 3_000), at: '' })
-				}
-				scannedThreads.add(id)
-			}
-		} catch (err) {
-			amp.logger.log('example sync failed', err)
-		}
+	const saveExamples = async (tools: Parameters<typeof store.save>[0], lead: PluginThread, changes: Example[]) => {
+		const next = new Map([...localExamples(lead.id), ...changes].map(e => [e.key, e]))
+		try { writeFileSync(join(cacheDir, `examples-${lead.id}.json`), JSON.stringify([...next.values()].slice(-40)), { mode: 0o600 }) }
+		catch { amp.logger.log('Fusion Lite could not update the local precedent cache') }
+		try { await store.save(tools, lead, changes) }
+		catch (err) { amp.logger.log('Fusion Lite could not save private precedent history:', String(err).slice(0, 160)) }
+	}
+	const examplesFor = async (tools: Parameters<typeof store.read>[0], lead: ThreadID) => {
+		const remote = await store.read(tools, lead).catch(() => {
+			amp.logger.log('Fusion Lite could not discover private precedent histories')
+			return []
+		})
+		return [...new Map([...localExamples(lead), ...remote].map(e => [e.key, e])).values()]
 	}
 
 	/** Delegations awaiting credit assignment when the lead's turn ends. */
-	interface Pending { key: string; tier: string; brief: string; report: string; status: ReportStatus; verdict: string; escalated: boolean; thread: ThreadID }
+	interface Pending { key: string; tier: string; model: string; task: string; brief: string; report: string; status: ReportStatus; verdict: string; escalated: boolean }
 	const pending = new Map<ThreadID, Pending[]>()
 	/** Examples labeled at the end of the lead's last turn, checked for steering on the next user message. */
-	const lastTurn = new Map<ThreadID, { examples: Example[]; thread: Map<string, ThreadID>; answer: string }>()
-
-	const writeLabel = async (thread: ThreadID, e: Example) => {
-		const label = encodeLabel(e)
-		if (!label) return
-		try {
-			const t = amp.threads.get(thread)
-			const keep = (await t.labels()).filter((l) => !l.startsWith(`fl-${e.key}-`))
-			const next = [...new Set([...keep, 'fl-example', label])]
-			if (next.length <= 20) await t.setLabels(next)
-			else amp.logger.log(`label limit reached on ${thread}; example ${e.key} kept locally only`)
-		} catch (err) {
-			amp.logger.log('label write failed', err)
-		}
-	}
+	const lastTurn = new Map<ThreadID, { examples: Example[]; answer: string }>()
 
 	/** Credit assignment at the end of the lead's turn: did the routed model get it right? */
-	amp.on('agent.end', async (event) => {
+	amp.on('agent.end', async (event, ctx) => {
 		const items = pending.get(event.thread.id)
 		if (!items?.length) return
 		pending.delete(event.thread.id)
@@ -376,7 +342,6 @@ export default async function (amp: PluginAPI) {
 			.flatMap(({ call }) => amp.helpers.filesModifiedByToolCall(call) ?? [])
 			.map((u) => amp.helpers.filePathFromURI(u).split('/').pop()!)
 		const done: Example[] = []
-		const threads = new Map<string, ThreadID>()
 		for (const it of items) {
 			const leadRedid = leadEdits.some((f) => f && it.report.includes(f))
 			let credit = ruleCredit({ status: it.status, verdict: it.verdict, escalated: it.escalated, leadRedid })
@@ -400,18 +365,16 @@ export default async function (amp: PluginAPI) {
 					amp.logger.log('credit assignment failed', err)
 				}
 			}
-			const e: Example = { key: it.key, tier: it.tier, ...credit, steered: false, brief: clip(it.brief, 3_000), at: new Date().toISOString() }
-			saveExample(e)
-			await writeLabel(it.thread, e)
-			threads.set(e.key, it.thread)
+			const e: Example = { key: it.key, tier: it.tier, model: it.model, ...credit, steered: false, brief: it.task.trim().slice(0, 600), at: new Date().toISOString() }
 			done.push(e)
 			amp.logger.log(`credit ${e.key} ${e.tier}: ${e.outcome}/${e.fit} (${how})`)
 		}
-		lastTurn.set(event.thread.id, { examples: done, thread: threads, answer: answerText })
+		await saveExamples(ctx.tools, ctx.thread, done)
+		lastTurn.set(event.thread.id, { examples: done, answer: answerText })
 	})
 
 	/** Steering: if the user's next message corrects the result, the delegations behind it get the blame. */
-	amp.on('agent.start', async (event) => {
+	amp.on('agent.start', async (event, ctx) => {
 		const last = lastTurn.get(event.thread.id)
 		if (!last) return {}
 		lastTurn.delete(event.thread.id)
@@ -424,11 +387,7 @@ export default async function (amp: PluginAPI) {
 				instructions: 'The user reply corrects, rejects, or redirects the work the agent just reported (for example: that is wrong, you missed X, undo that, not what I asked). A follow-up request for new work or a thank-you does not count.',
 			})
 			if (r.noul >= 0.6) {
-				for (const e of last.examples) {
-					const s: Example = { ...e, steered: true, outcome: e.outcome === 'success' ? 'partial' : e.outcome }
-					saveExample(s)
-					await writeLabel(last.thread.get(e.key)!, s)
-				}
+				await saveExamples(ctx.tools, ctx.thread, last.examples.map(e => ({ ...e, steered: true, outcome: e.outcome === 'success' ? 'partial' : e.outcome })))
 				amp.logger.log(`steering detected (${pct(r.noul)}); ${last.examples.length} examples marked`)
 			}
 		} catch (err) {
@@ -438,24 +397,24 @@ export default async function (amp: PluginAPI) {
 	})
 
 	/** On each brief: the cheapest tier likely to succeed, and whether the lead should keep the task. */
-	const classifyBrief = async (lead: ThreadID, brief: string, avail: Set<string>) => {
+	const classifyBrief = async (lead: ThreadID, brief: string, avail: Set<string>, tools: Parameters<typeof examplesFor>[0]) => {
 		const fallback = nearestAvailable(config.tiers, avail, config.defaultTier)!
 		const choices = config.tiers.filter((t) => avail.has(t.name))
 		if (config.decisionModel === 'none') return { tier: fallback, keep: 0, route: 'default tier (decision model off)' }
 		if (choices.length === 1) return { tier: fallback, keep: 0, route: 'only available model' }
-		const precs = precedents(brief, [...examples.values()].filter((e) => avail.has(e.tier)))
+		const precs = precedents(brief, (await examplesFor(tools, lead)).filter(e => choices.some(t => t.name === e.tier && t.model === e.model)))
 		try {
 			const r = await amp.ai.decide({
 				threadID: lead,
 				model: config.decisionModel as DecisionModel,
 				state: precs.length
-					? { brief: clip(brief, 15_000), pastSimilarTasks: precs.map((e) => ({ brief: clip(e.brief, 600), model: e.tier, outcome: e.outcome, modelFit: e.fit, userHadToSteer: e.steered })) }
+					? { brief: clip(brief, 15_000), pastSimilarTasks: precs.map(e => ({ id: e.key, brief: e.brief, tier: e.tier, model: e.model, outcome: e.outcome, modelFit: e.fit, userHadToSteer: e.steered })) }
 					: clip(brief, 20_000),
 				questions: {
 					tier: {
 						type: 'choice',
-						instructions: 'A frontier lead model is delegating this coding task to a sidekick. Pick the model best suited to complete it correctly on the first try, judging by each model\'s strengths. Models are listed weakest first; when several fit equally well, prefer the earlier (cheaper, faster) one. When past similar tasks are given, learn from them: avoid a model that was too weak for similar work, and step down from one that was overkill.',
-						criteria: Object.fromEntries(choices.map((t) => [t.name, t.use || t.model])),
+						instructions: 'Pick the sidekick best suited to complete this coding task correctly on the first try. Use strengths and similar outcomes to judge fit: avoid models that were too weak and step down from overkill. When models fit equally well, prefer the higher indicative speed rating (10 is fastest). If ratings tie or are missing, prefer the earlier tier.',
+						criteria: Object.fromEntries(choices.map((t) => [t.name, `${t.use || t.model}${t.speed === undefined ? '' : ` Indicative speed: ${t.speed}/10.`}`])),
 					},
 					keep: {
 						type: 'noul',
@@ -576,8 +535,7 @@ export default async function (amp: PluginAPI) {
 					tierName = i.tier
 					route = 'lead override'
 				} else {
-					await syncExamples(ctx.tools)
-					const c = await classifyBrief(lead, brief, avail)
+					const c = await classifyBrief(lead, brief, avail, ctx.tools)
 					if (c.keep >= 0.7) {
 						record({ ...base(), model: config.leadModel, effort: config.leadEffort, thread: null, outcome: 'kept', escalation: null, durationMs: Date.now() - t0, usage: null, route: c.route })
 						return `Router: keep this task yourself (${c.route}). It looks like it needs frontier judgment. Nothing was delegated. To delegate anyway, call again with tier set.`
@@ -680,7 +638,7 @@ export default async function (amp: PluginAPI) {
 					record({ ...entry, outcome: report.status, escalation: report.escalation, verdict: judged.note })
 					const queue = pending.get(lead) ?? []
 					const willEscalate = judged.verdict === 'escalate' && !!nextAvailableAbove(config.tiers, avail, tier.name) && pass === 0 && attempt < config.maxRetries + 1
-					queue.push({ key: r.key, tier: tier.name, brief, report: r.text, status: report.status, verdict: judged.note, escalated: willEscalate, thread: thread.id })
+					queue.push({ key: r.key, tier: tier.name, model: tier.model, task: i.task, brief, report: r.text, status: report.status, verdict: judged.note, escalated: willEscalate })
 					pending.set(lead, queue)
 					out.push(
 						`Pass ${pass + 1}: ${tier.name} = ${tier.model} (${tier.effort ?? 'default effort'}) · thread ${thread.id} · ${formatDuration(durationMs)} · attempt ${attempt}`,
@@ -777,6 +735,7 @@ export default async function (amp: PluginAPI) {
 			await loadConfig()
 			const lead = ctx.thread.id
 			// The ledger file is the record of truth: it survives plugin reloads.
+			const examples = await examplesFor(ctx.tools, lead)
 			const own: LedgerEntry[] = []
 			try {
 				for (const line of readFileSync(ledgerFile, 'utf8').split('\n')) {
@@ -803,8 +762,8 @@ export default async function (amp: PluginAPI) {
 					return sk ? `${connectedSidekicks.has(lead) ? 'Persistent' : 'Previous'} sidekick: ${sk.thread} · ${sk.tier} · context ${Math.round(sk.contextTokens / 1000)}k · idle ${formatDuration(Date.now() - sk.lastActiveAt)}` : 'Persistent sidekick: none yet'
 				})(),
 				'',
-				`Learned outcomes (${examples.size} delegations, all threads):`,
-				...Object.entries(tierStats([...examples.values()])).map(([t, c]) => `- ${t}: ${c.n} · success ${c.success}, partial ${c.partial}, failed ${c.failed} · too weak ${c.too_weak}, right ${c.right}, overkill ${c.overkill} · steered ${c.steered}`),
+				`Learned outcomes (${examples.length} delegations, local and private project history):`,
+				...Object.entries(tierStats(examples)).map(([t, c]) => `- ${t}: ${c.n} · success ${c.success}, partial ${c.partial}, failed ${c.failed} · too weak ${c.too_weak}, right ${c.right}, overkill ${c.overkill} · steered ${c.steered}`),
 				'',
 				`Ledger (${own.length}):`,
 				...own.map(

@@ -4,14 +4,16 @@ A two-model coding mode for Amp, after Cognition's Devin Fusion idea. A frontier
 
 | Role | Default | Billed through |
 | --- | --- | --- |
-| Lead | `anthropic/claude-opus-5-5`, effort `high` | Claude subscription |
+| Lead | `openai/gpt-6.3-astra`, effort `high` | ChatGPT subscription |
 | Sidekick roster, weakest first | `luna` GPT-6 Luna, `haiku` Haiku 5.5, `terra` GPT-6.1 Terra (default), `sonnet` Sonnet 5.5, `sol` GPT-6.2 Sol, `astra` GPT-6.3 Astra | ChatGPT or Claude subscription |
-| Reviewer | `openai/gpt-6.3-astra`, effort `high` | ChatGPT subscription |
+| Preferred reviewer | `anthropic/claude-opus-5-5`, effort `high` | Claude subscription |
 | Router | `typesafe/jev` decision model | Amp credits, about $0.04 per million input tokens |
 
 Each roster entry carries a `use` description of its strengths, drawn from Amp's model guidance and December 2026 evaluations (Ramp SWE-Bench v2, Vals Terminal-Bench 4.1). When two models fit equally well, the router prefers the higher `speed` rating. These ratings are estimates, not benchmark results. Fable 5.2 is not in the default roster because the tested Claude subscription did not include it.
 
-**Only subscription-billed models are eligible.** Before each delegation the plugin checks (cached for 10 minutes) which roster models your linked subscriptions serve right now. Models that would bill Amp credits or an API key are dropped, so when ChatGPT hits its limit the router picks among the Claude entries, and escalation skips unavailable models. If none qualify, delegation is refused.
+**Workers require a subscription by default.** Before delegating or reviewing, Fusion Lite checks `amp usage` and skips a provider when all its reported subscriptions have a zero limit with a future reset. Usage can be stale or unavailable. The plugin caches the shortlist for up to ten minutes but checks the selected model's actual billing route on each delegation. It excludes the active lead model. If no eligible worker remains, it refuses the task.
+
+If an automatically chosen sidekick hits a quota error on its first pass, Fusion Lite can use its one retry on another eligible provider. The replacement sees the same checkout and instructions to inspect partial work, not the old transcript. Timeouts, cancellation and explicit tier requests do not trigger quota retries. A running lead cannot switch providers automatically. Check [Model Routing](https://ampcode.com/settings/model-routing) before selecting a lead.
 
 ## Dynamic routing
 
@@ -39,7 +41,9 @@ Link Claude and ChatGPT in Amp's model provider settings. Jev uses Amp credits b
 
 ## Select it
 
-Open the model picker, then **Other Models → Your Agents → Fusion Lite**. In the CLI, pick it from the mode selector. The thread header shows "Fusion Lite", and child threads show "Fusion sidekick", "Fusion scout", or "Fusion reviewer" under the lead thread.
+Open **Other Models → Your Agents** in the model picker. Choose **Fusion Lite** (`fusion-lite`) for the configured lead, Astra 6.3 by default, or **Fusion Lite · Opus** (`fusion-lite-opus`) for Opus 5.5. Both use the configured lead effort. The same modes appear in the CLI selector.
+
+For a single task, ask the lead to “use Sol for this implementation” or “have Sonnet review this change.” Both tools accept a roster name via `tier`. Ask for `fusion_status` to see the current lead, quota signals and recent assignments. Persistent roster changes still use the config file.
 
 ## Configure
 
@@ -53,7 +57,7 @@ Edit `config.json` beside `index.ts` in your User Plugins repository, then push.
 | `decisionModel` | `typesafe/jev`, `openai/gpt-6-luna`, `google-vertex/gemini-decision-1`, or `none` for rules only |
 | `switchContextTokens` | Context size that triggers a sidekick handoff (100000) |
 | `cacheColdMinutes` | Idle time after which a model switch is free (5) |
-| `reviewerModel`, `reviewerEffort` | Cross-provider reviewer |
+| `reviewerModel`, `reviewerEffort` | Preferred independent reviewer and its effort |
 | `allowPaidFallback` | `false` (default) refuses to start a worker on a model that Amp credits or a pay-per-token API key would serve |
 | `timeoutMinutes` | Longest single worker turn before it is cancelled (20) |
 | `maxParallel` | Concurrent worker turns per lead thread (3) |
@@ -64,7 +68,7 @@ Run `amp plugins show-agent-options` for valid model IDs and efforts. Where a cl
 ## Tools the lead gets
 
 - `fusion_delegate` (always visible): brief the sidekick with task, reason, label, files, constraints, and acceptance criteria. Writing tasks can reuse one persistent sidekick thread per lead while the plugin process stays connected. After a reload, the next task starts a fresh worker. Only one writing task runs at a time; `readOnly: true` tasks run in parallel in fresh scout threads with edit tools excluded. Returns the report, `STATUS`, `ESCALATION`, thread ID, time, and tokens.
-- `fusion_review` (deferred, through `tool_search`/`code_exec`): one skeptical review from the other provider, for high-risk changes only.
+- `fusion_review` (deferred, through `tool_search`/`code_exec`): one independent review for high-risk changes. If the preferred reviewer is the lead or is unavailable, try the Astra, Sol and Sonnet tiers in descending roster order. This can use a different model from the same provider. An explicit reviewer tier disables fallback.
 - `fusion_status` (deferred): model assignments, routing checks, the persistent sidekick, and a ledger of every delegation with reason, outcome, escalation, attempt, time, and tokens. `cost: true` adds Amp-billed cost per worker thread.
 
 The lead mode removes `Task` and `create_thread`, so all bulk work goes through the sidekick.

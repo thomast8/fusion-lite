@@ -1,11 +1,13 @@
 // @amp-agent-mode {"key":"fusion-lite","label":"Fusion Lite"}
+// @amp-agent-mode {"key":"fusion-lite-opus","label":"Fusion Lite · Opus"}
 
-import type { Agent, DecisionModel, PluginAPI, PluginThread, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
+import type { DecisionModel, PluginAPI, PluginThread, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { precedentStore } from './learning'
 import {
 	buildBrief,
+	exhaustedProviders,
 	type DelegateInput,
 	type FusionConfig,
 	formatDuration,
@@ -34,7 +36,7 @@ import {
 } from './lib'
 
 export const description =
-	'Fusion Lite: a lead/sidekick coding mode. A frontier lead (Opus 5.5) plans, reviews and accepts; a persistent OpenAI sidekick implements and tests. A Jev decision model picks the sidekick tier per task, escalates on struggle, and switches models at compaction points.'
+	'Fusion Lite: an Astra or Opus lead plans and reviews. Jev routes implementation and tests to subscription-backed sidekicks, skipping exhausted providers.'
 
 const LEAD_INSTRUCTIONS = `You are the lead of Fusion Lite, a two-model team. You own intent, architecture, task decomposition, hard debugging, review, disagreements, and final acceptance. A cheaper sidekick model does the bulk work through the fusion_delegate tool.
 
@@ -165,24 +167,31 @@ export default async function (amp: PluginAPI) {
 
 	// ---- Agents and the model-picker mode -------------------------------------------------------
 
-	let modeSub: Subscription | undefined
-	let leadAgent: Agent
-	const registerMode = () => {
-		modeSub?.unsubscribe()
-		leadAgent = amp.createAgent({
-			name: 'Fusion Lite lead',
-			model: config.leadModel as `${string}/${string}`,
+	const modes: Subscription[] = []
+	const addMode = (key: string, label: string, model: string) => {
+		const leadAgent = amp.createAgent({
+			name: `${label} lead`,
+			model: model as `${string}/${string}`,
 			reasoningEffort: config.leadEffort,
 			instructions: LEAD_INSTRUCTIONS,
 			// Bulk work goes through fusion_delegate; Task and create_thread would spawn more lead-priced agents.
 			tools: { exclude: ['Task', 'create_thread'] },
-			display: { label: 'Fusion Lite', color: '#0e7490' },
+			display: { label, color: '#0e7490' },
 		})
-		modeSub = amp.registerAgentMode({
-			key: 'fusion-lite',
-			description: `Lead ${config.leadModel} (${config.leadEffort}) plans, reviews and accepts; a persistent sidekick (${config.tiers.map((t) => t.model.split('/')[1]).join(' / ')}, routed per task) explores, implements and tests. Use for substantial coding tasks where you want frontier judgment at lower cost.`,
+		modes.push(amp.registerAgentMode({
+			key,
+			description: `Lead ${model} (${config.leadEffort}) plans and reviews. Jev routes implementation to eligible sidekicks.`,
 			agent: leadAgent.definition,
-		})
+		}))
+	}
+	const registerMode = () => {
+		for (const mode of modes.splice(0)) mode.unsubscribe()
+		addMode('fusion-lite', 'Fusion Lite', config.leadModel)
+		addMode('fusion-lite-opus', 'Fusion Lite · Opus', 'anthropic/claude-opus-5-5')
+	}
+	const activeLead = async (thread: PluginThread) => {
+		const { definition } = await thread.agent()
+		return definition.kind === 'agent-definition' ? definition.model : definition.mode
 	}
 	registerMode()
 
@@ -210,9 +219,17 @@ export default async function (amp: PluginAPI) {
 
 	// ---- Guards -------------------------------------------------------------------------------
 
-	const checkRouting = async (model: string, thread: ThreadID): Promise<Routing> => {
+	const quota = async () => {
+		if (config.allowPaidFallback) return new Set<string>()
+		const usage = await amp.$`amp usage`.catch(() => null)
+		const out = exhaustedProviders(usage?.stdout ?? '')
+		for (const model of routingCache.keys()) if (out.has(model.split('/')[0]!)) routingCache.delete(model)
+		return out
+	}
+
+	const checkRouting = async (model: string, thread: ThreadID, since = 0): Promise<Routing> => {
 		const cached = routingCache.get(model)
-		if (cached && Date.now() - cached.at < ROUTING_TTL_MS) return cached.r
+		if (cached && cached.at >= since && Date.now() - cached.at < ROUTING_TTL_MS) return cached.r
 		const res = await amp.$`amp config model-providers check-access --provider-model ${model} --thread ${thread}`
 		const routing = parseRouting(model, res.stdout || res.stderr)
 		routingCache.set(model, { r: routing, at: Date.now() })
@@ -220,21 +237,22 @@ export default async function (amp: PluginAPI) {
 	}
 
 	/** Tiers whose model is billed to a subscription right now (or allowed by allowPaidFallback). */
-	const availableTiers = async (thread: ThreadID) => {
-		const checks = await Promise.all(config.tiers.map(async (t) => [t, routingBlocker(await checkRouting(t.model, thread), config.allowPaidFallback)] as const))
+	const availableTiers = async (thread: ThreadID, leadModel: string) => {
+		const out = await quota()
+		const checks = await Promise.all(config.tiers.map(async (t) => {
+			if (t.model === leadModel) return [t, 'already the lead'] as const
+			if (out.has(t.model.split('/')[0]!)) return [t, 'subscription exhausted'] as const
+			return [t, routingBlocker(await checkRouting(t.model, thread), config.allowPaidFallback)] as const
+		}))
 		return {
 			avail: new Set(checks.filter(([, b]) => !b).map(([t]) => t.name)),
 			blocked: checks.filter(([, b]) => b).map(([t, b]) => `${t.name}: ${b}`),
 		}
 	}
 
-	const guard = async (ctx: { thread: PluginThread }, models: string[]) => {
+	const guard = (ctx: { thread: PluginThread }) => {
 		if (workerThreads.has(ctx.thread.id)) {
 			throw new Error('Fusion Lite workers cannot delegate further (recursion guard). Do the work yourself.')
-		}
-		for (const model of models) {
-			const blocker = routingBlocker(await checkRouting(model, ctx.thread.id), config.allowPaidFallback)
-			if (blocker) throw new Error(`Fusion Lite refused to delegate: ${blocker}`)
 		}
 	}
 
@@ -515,11 +533,13 @@ export default async function (amp: PluginAPI) {
 				refuse(`Fusion Lite: unknown tier "${i.tier}". Tiers: ${config.tiers.map((t) => t.name).join(', ')}.`)
 			}
 			try {
-				await guard(ctx, [])
+				guard(ctx)
 			} catch (err) {
 				refuse((err as Error).message)
 			}
-			const { avail, blocked } = await availableTiers(lead)
+			const started = Date.now()
+			const leadModel = await activeLead(ctx.thread)
+			const { avail, blocked } = await availableTiers(lead, leadModel)
 			if (!avail.size) refuse(`Fusion Lite refused to delegate: no sidekick model is billed to a subscription right now.\n${blocked.join('\n')}`)
 			if (i.tier && !avail.has(i.tier)) refuse(`Fusion Lite: tier "${i.tier}" is unavailable: ${blocked.find((b) => b.startsWith(i.tier + ':')) ?? 'not billed to a subscription'}`)
 			if (!readOnly) {
@@ -539,21 +559,21 @@ export default async function (amp: PluginAPI) {
 				} else {
 					const c = await classifyBrief(lead, brief, i.reason, avail, ctx.tools)
 					if (c.keep >= 0.7) {
-						record({ ...base(), model: config.leadModel, effort: config.leadEffort, thread: null, outcome: 'kept', escalation: null, durationMs: Date.now() - t0, usage: null, route: c.route })
+						record({ ...base(), model: leadModel, effort: config.leadEffort, thread: null, outcome: 'kept', escalation: null, durationMs: Date.now() - t0, usage: null, route: c.route })
 						return `Router: keep this task yourself (${c.route}). It looks like it needs frontier judgment. Nothing was delegated. To delegate anyway, call again with tier set.`
 					}
 					tierName = c.tier
 					route = c.route
 				}
 				const floor = minTier.get(attemptKey)
-				if (floor && tierIndex(config.tiers, floor) > tierIndex(config.tiers, tierName)) {
+				if (!i.tier && floor && tierIndex(config.tiers, floor) > tierIndex(config.tiers, tierName)) {
 					const raised = avail.has(floor) ? floor : nextAvailableAbove(config.tiers, avail, floor)?.name
 					if (raised) {
 						route += `; raised to ${raised} (escalated earlier)`
 						tierName = raised
 					}
 				}
-				if (blocked.length) route += ` · unavailable: ${blocked.map((b) => b.split(':')[0]).join(', ')}`
+				if (blocked.length) route += ` · excluded: ${blocked.map(b => b.endsWith('subscription exhausted') || b.endsWith('already the lead') ? b : b.split(':')[0]).join(', ')}`
 				try {
 					release = takeSlot(lead)
 				} catch (err) {
@@ -566,6 +586,16 @@ export default async function (amp: PluginAPI) {
 				let previous: { tier: string; text: string } | null = null
 				for (let pass = 0; pass < 2; pass++) {
 					const passStart = Date.now()
+					const since = pass ? passStart : started
+					// A cached route can shortlist a model but cannot authorize a new worker turn.
+					const eligible = async (model: string) => !routingBlocker(await checkRouting(model, lead, since), config.allowPaidFallback)
+					while (!await eligible(tierOf(tierName).model)) {
+						avail.delete(tierName)
+						const alternate = nearestAvailable(config.tiers, avail, tierName)
+						if (i.tier || !alternate) return refuse(`Fusion Lite: ${tierName} lost its eligible route. No worker started for this pass.`)
+						route += `; ${tierName} unavailable, switching to ${alternate}`
+						tierName = alternate
+					}
 					let thread: PluginThread | undefined
 					let switchNote: string
 					let handoff: string | null = null
@@ -575,8 +605,10 @@ export default async function (amp: PluginAPI) {
 						// A thread whose model changed with the config, or is no longer billed to a subscription, is not reused.
 						const rec = sidekicks.get(lead)
 						const connected = connectedSidekicks.get(lead)
-						const cur = rec && connected?.id === rec.thread && rec.model === tierOf(rec.tier).model && avail.has(rec.tier) ? rec : undefined
-						const plan = planSwitch(cur, tierName, config.tiers, Date.now(), config)
+						const cur = rec && connected?.id === rec.thread && rec.model === tierOf(rec.tier).model && avail.has(rec.tier) && await eligible(rec.model) ? rec : undefined
+						const plan = cur && i.tier && cur.tier !== tierName
+							? { action: 'handoff', tier: tierName, reason: 'explicit tier override' }
+							: planSwitch(cur, tierName, config.tiers, Date.now(), config)
 						tierName = plan.tier
 						switchNote = `${plan.action}: ${plan.reason}`
 						if (plan.action === 'reuse') thread = connected
@@ -586,11 +618,7 @@ export default async function (amp: PluginAPI) {
 						}
 					}
 					const tier = tierOf(tierName)
-					try {
-						await guard(ctx, [tier.model])
-					} catch (err) {
-						refuse((err as Error).message, tier.model, tier.effort ?? 'default')
-					}
+					ctx.signal.throwIfAborted()
 					thread ??= await sidekickAgent(tier, readOnly).createThread({ parentThreadID: lead })
 					workerThreads.add(thread.id)
 					await ctx.thread.addLabels(['fusion-lite']).catch(() => {})
@@ -629,6 +657,23 @@ export default async function (amp: PluginAPI) {
 							saveSidekicks()
 						}
 						record({ ...entry, outcome: r.timedOut ? 'timeout' : 'error', escalation: null, error: r.error })
+						if (!r.timedOut && !i.tier && pass === 0 && attempt < config.maxRetries + 1) {
+							const provider = tier.model.split('/')[0]!
+							const exhausted = await quota()
+							if (/usage limit reached|subscription (?:usage )?limit|quota exceeded|insufficient_quota/i.test(r.error)) exhausted.add(provider)
+							if (exhausted.has(provider)) {
+								for (const t of config.tiers) if (exhausted.has(t.model.split('/')[0]!)) avail.delete(t.name)
+								const alternate = nearestAvailable(config.tiers, avail, tier.name)
+								if (alternate) {
+									route = `${tier.name} quota exhausted; retrying on ${alternate}`
+									out.push(`Pass 1: ${route} (thread ${thread.id})`)
+									previous = { tier: tier.name, text: 'Subscription exhausted. Check the working tree for partial work before continuing. Do not repeat completed actions.' }
+									tierName = alternate
+									attempts.set(attemptKey, ++attempt)
+									continue
+								}
+							}
+						}
 						throw new Error(
 							r.timedOut
 								? `Sidekick timed out after ${config.timeoutMinutes} minutes and was cancelled (thread ${thread.id}). Its partial work may be in the checkout; inspect it before retrying.`
@@ -679,31 +724,46 @@ export default async function (amp: PluginAPI) {
 
 	amp.registerTool({
 		name: 'fusion_review',
-		title: 'Cross-provider review',
+		title: 'Independent review',
 		transcriptGroup: { active: 'Reviewer checking changes', complete: 'Reviewer finished' },
 		description:
-			'Ask an independent reviewer from a different model provider to review the current uncommitted changes (or a named commit range). Use only for high-risk work such as security, concurrency, migrations, data loss, or public APIs, and at most once per change. The reviewer cannot edit files.',
+			'Ask an independent reviewer to review the current changes or commit range. Prefers another provider, with a different model on the same subscription as backup. Use once for high-risk work only. Set tier only when the user requests a specific reviewer.',
 		inputSchema: {
 			type: 'object',
 			properties: {
 				intent: { type: 'string', description: 'What the change is meant to do and its acceptance criteria.' },
 				reason: { type: 'string', description: 'Why this change is high-risk enough to need a review.' },
 				scope: { type: 'string', description: 'What to review, such as "uncommitted changes" (default), "HEAD~2..HEAD", or specific paths.' },
+				tier: { type: 'string', description: 'Optional reviewer override by sidekick tier name.' },
 			},
 			required: ['intent', 'reason'],
 		},
 		async execute(input, ctx) {
 			await loadConfig()
-			const { intent, reason, scope } = input as { intent: string; reason: string; scope?: string }
+			const { intent, reason, scope, tier } = input as { intent: string; reason: string; scope?: string; tier?: string }
 			const lead = ctx.thread.id
-			await guard(ctx, [config.reviewerModel])
+			guard(ctx)
+			const leadModel = await activeLead(ctx.thread)
+			const out = await quota()
+			const candidates = tier ? config.tiers.filter(t => t.name === tier).map(t => t.model)
+				: [config.reviewerModel, ...config.tiers.filter(t => ['astra', 'sol', 'sonnet'].includes(t.name)).reverse().map(t => t.model)]
+			let model: string | undefined
+			for (const candidate of new Set(candidates)) {
+				if (candidate === leadModel || out.has(candidate.split('/')[0]!)) continue
+				routingCache.delete(candidate)
+				if (!routingBlocker(await checkRouting(candidate, lead), config.allowPaidFallback)) {
+					model = candidate
+					break
+				}
+			}
+			if (!model) throw new Error(`No eligible independent reviewer for ${tier ?? 'the configured roster'}. Check fusion_status.`)
 			const release = takeSlot(lead)
 			const t0 = Date.now()
-			const base = { at: new Date().toISOString(), lead, kind: 'review' as const, label: 'review', reason, model: config.reviewerModel, effort: config.reviewerEffort, attempt: 1 }
+			const base = { at: new Date().toISOString(), lead, kind: 'review' as const, label: 'review', reason, model, effort: config.reviewerEffort, attempt: 1 }
 			try {
 				const reviewer = amp.createAgent({
 					name: 'Fusion Lite reviewer',
-					model: config.reviewerModel as `${string}/${string}`,
+					model: model as `${string}/${string}`,
 					reasoningEffort: config.reviewerEffort,
 					instructions: REVIEWER_INSTRUCTIONS,
 					tools: { exclude: [...SIDEKICK_TOOL_EXCLUDES, ...READ_ONLY_EXCLUDES] },
@@ -720,7 +780,7 @@ export default async function (amp: PluginAPI) {
 				}
 				const verdict = /VERDICT:\s*(approve|changes_requested)/i.exec(r.text)?.[1]?.toLowerCase() as 'approve' | 'changes_requested' | undefined
 				record({ ...base, thread: thread.id, outcome: verdict ?? 'unknown', escalation: null, durationMs, usage })
-				return `Reviewer ${config.reviewerModel} (${config.reviewerEffort}) · thread ${thread.id} · ${formatDuration(durationMs)}\nUsage: ${usage ?? 'unavailable'}\nVerdict: ${verdict ?? 'unknown'}\n\n${r.text.trim()}\n\nWeigh each finding yourself; do not start another review round for the same change.`
+				return `Reviewer ${model} (${config.reviewerEffort}) · thread ${thread.id} · ${formatDuration(durationMs)}\nUsage: ${usage ?? 'unavailable'}\nVerdict: ${verdict ?? 'unknown'}\n\n${r.text.trim()}\n\nWeigh each finding yourself; do not start another review round for the same change.`
 			} finally {
 				release()
 			}
@@ -747,10 +807,11 @@ export default async function (amp: PluginAPI) {
 				}
 			} catch {}
 			const lines = [
-				`Lead: ${config.leadModel} (${config.leadEffort})`,
+				`Lead: ${await activeLead(ctx.thread)}`,
+				`Exhausted providers: ${[...await quota()].join(', ') || 'none reported'}`,
 				`Sidekick tiers (default ${config.defaultTier}): ${config.tiers.map((t) => `${t.name}=${t.model}${t.effort ? ` (${t.effort})` : ''}`).join(', ')}`,
 				`Router: ${config.decisionModel === 'none' ? 'rules only' : config.decisionModel} · compact at ${Math.round(config.switchContextTokens / 1000)}k tokens · cache cold after ${config.cacheColdMinutes}m`,
-				`Reviewer: ${config.reviewerModel} (${config.reviewerEffort})`,
+				`Preferred reviewer: ${config.reviewerModel} (${config.reviewerEffort})`,
 				`Paid fallback: ${config.allowPaidFallback ? 'allowed' : 'blocked'} · timeout ${config.timeoutMinutes}m · maxParallel ${config.maxParallel} · maxRetries ${config.maxRetries}`,
 				...configWarnings.map((w) => `Config warning: ${w}`),
 				'',

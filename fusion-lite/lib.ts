@@ -44,15 +44,15 @@ export interface FusionConfig {
 }
 
 export const DEFAULTS: FusionConfig = {
-	leadModel: 'anthropic/claude-opus-5-5',
+	leadModel: 'openai/gpt-6.3-astra',
 	leadEffort: 'high',
 	// Latest frontier models only, weakest first. Strengths come from Amp's model guidance and public
-	// evaluations (Ramp SWE-Bench v2, Vals Terminal-Bench 4.1, Dec 2026). Opus 5.5 is the lead, so it is not listed; Fable 5.2 is left out because Claude subscriptions do not serve it.
+	// evaluations (Ramp SWE-Bench v2, Vals Terminal-Bench 4.1, Dec 2026).
 	tiers: [
 		{ name: 'luna', model: 'openai/gpt-6-luna', speed: 10, use: 'Cheapest and fastest. Only trivial single-step work: one small well-specified edit, a lookup, or running one command and reporting its output. Weak at multi-step terminal work.', pushback: false },
-		{ name: 'haiku', model: 'anthropic/claude-haiku-5-5', speed: 9, use: 'Very fast. Codebase search and exploration, reading and summarizing code, small well-defined fixes. Falls behind on long multi-step tasks. Uses the Claude quota shared with the lead.', pushback: false },
+		{ name: 'haiku', model: 'anthropic/claude-haiku-5-5', speed: 9, use: 'Very fast. Codebase search and exploration, reading and summarizing code, small well-defined fixes. Falls behind on long multi-step tasks.', pushback: false },
 		{ name: 'terra', model: 'openai/gpt-6.1-terra', speed: 8, use: 'Scoped implementation in a few files, boilerplate, routine refactors, writing tests, running builds, quick checks. Reasons little, so harder multi-file work belongs higher.', pushback: true },
-		{ name: 'sonnet', model: 'anthropic/claude-sonnet-5-5', speed: 6, use: 'Everyday features, bug fixes and tests when clearly described; good front-end and UI work; strong on terminal-heavy tasks. Token-hungry and uses the Claude quota shared with the lead.', pushback: true },
+		{ name: 'sonnet', model: 'anthropic/claude-sonnet-5-5', speed: 6, use: 'Everyday features, bug fixes and tests when clearly described; good front-end and UI work; strong on terminal-heavy tasks. Token-hungry.', pushback: true },
 		{ name: 'sol', model: 'openai/gpt-6.2-sol', speed: 7, use: 'Large, well-specified implementation across files or modules: ports from a working reference, migrations, refactors and integration with clear tests. Also handles scoped concurrency and performance fixes.', pushback: true },
 		{ name: 'astra', model: 'openai/gpt-6.3-astra', speed: 3, use: 'Reserve for deep technical reasoning: infer an unknown failure mechanism, reconcile interacting invariants or derive a novel algorithm. Heavy on quota. File count, many steps or a large port alone do not qualify.', pushback: true },
 	],
@@ -60,7 +60,7 @@ export const DEFAULTS: FusionConfig = {
 	decisionModel: 'typesafe/jev',
 	switchContextTokens: 100_000,
 	cacheColdMinutes: 5,
-	reviewerModel: 'openai/gpt-6.3-astra',
+	reviewerModel: 'anthropic/claude-opus-5-5',
 	reviewerEffort: 'high',
 	allowPaidFallback: false,
 	timeoutMinutes: 20,
@@ -293,6 +293,18 @@ export function parseRouting(model: string, stdout: string): Routing {
 		connection: r ? 'Amp' : null,
 		error: ok ? undefined : JSON.stringify(data?.error ?? data).slice(0, 300),
 	}
+}
+
+/** Amp usage is advisory. Only skip a provider when every reported subscription is out. */
+export function exhaustedProviders(usage: string, now = Date.now()): Set<string> {
+	const exhausted = new Set<string>()
+	for (const [name, provider] of [['Claude', 'anthropic'], ['ChatGPT', 'openai']] as const) {
+		const lines = usage.split('\n').filter(line => line.startsWith(`**${name} Subscription`))
+		if (lines.length && lines.every(line => [...line.matchAll(/\b0% remaining, resets [^;]*?\(([^)]+)\)/g)].some(m => Date.parse(m[1]!) > now))) {
+			exhausted.add(provider)
+		}
+	}
+	return exhausted
 }
 
 /** Why delegation must stop, or null when routing is acceptable under the policy. */

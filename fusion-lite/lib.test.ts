@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { PluginAPI, PluginTools } from '@ampcode/plugin'
 import { historyContent, historyExamples, precedentStore } from './learning'
-import { DEFAULTS, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage } from './lib'
+import { DEFAULTS, exhaustedProviders, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage } from './lib'
 
 // Shape copied from real `amp config model-providers check-access` output (trimmed).
 const chatgpt = JSON.stringify({
@@ -10,6 +10,16 @@ const chatgpt = JSON.stringify({
 })
 
 describe('billing guard', () => {
+	test('a zero limit blocks only its provider until reset, even when another window has quota', () => {
+		const now = Date.parse('2026-12-18T16:00Z')
+		const claude = '**Claude Subscription:** 5-hour limit 0% remaining, resets in 2 hours (2026-12-18T18:00Z); weekly limit 39% remaining'
+		const chat = '**ChatGPT Subscription "Personal":** weekly limit 10% remaining, resets in 3 days (2026-12-21T16:00Z)'
+		expect([...exhaustedProviders(`${claude}\n${chat}`, now)]).toEqual(['anthropic'])
+		expect([...exhaustedProviders(`${claude}\n${chat.replace('10%', '0%')}`, now + 7200000)]).toEqual(['openai'])
+		expect(exhaustedProviders(`${claude}\n**Claude Subscription "Work":** usage temporarily unavailable`, now).size).toBe(0)
+		expect(exhaustedProviders('', now).size).toBe(0)
+	})
+
 	test('subscription routing passes even when paid fallback is blocked', () => {
 		const r = parseRouting('openai/gpt-6.1-terra', 'Warning: noise before JSON\n' + chatgpt)
 		expect(r.billing).toBe('subscription')

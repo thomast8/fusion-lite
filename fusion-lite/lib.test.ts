@@ -1,9 +1,52 @@
 import { describe, expect, test } from 'bun:test'
-import type { PluginAPI, PluginTools, ThreadMessage } from '@ampcode/plugin'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { PluginAPI, PluginToolContext, PluginToolDefinition, PluginTools, ThreadMessage } from '@ampcode/plugin'
+import plugin from './index'
 import { historyContent, historyExamples, precedentStore } from './learning'
 import { DEFAULTS, exhaustedProviders, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage, workerProgress } from './lib'
 
 describe('worker progress', () => {
+	test('the lead gets the submitted worker link before the report and can collect it once across turns', async () => {
+		const cacheDirectory = mkdtempSync(join(tmpdir(), 'fusion-test-'))
+		const tools = new Map<string, PluginToolDefinition['execute']>()
+		const reply = Promise.withResolvers<ThreadMessage>()
+		let submitted = false
+		const worker = {
+			id: 'T-worker', messages: async () => [], waitForResponse: () => reply.promise,
+			appendUserMessage: async () => { submitted = true },
+			cancel: async () => { throw new Error('Unexpected cancellation') },
+		}
+		let end!: (event: { thread: { id: string }; status: 'done' }) => Promise<{ action: string; userMessage: string }>
+		const amp = {
+			system: { cacheDirectory, ampURL: 'https://amp.example' },
+			configuration: { get: async () => ({}), subscribe() {} }, logger: { log() {} },
+			$: async () => ({ stdout: chatgpt }), createAgent: () => ({ createThread: async () => worker }),
+			registerAgentMode() {}, registerCommand() {}, onDispose() {},
+			on(name: string, callback: typeof end) { if (name === 'agent.end') end = callback },
+			registerTool(tool: PluginToolDefinition) { tools.set(tool.name, tool.execute) },
+		} as unknown as PluginAPI
+		const thread = { id: 'T-lead', agent: async () => ({ definition: { mode: 'lead' } }), createQuickAction() {} }
+		const ctx = { thread, signal: new AbortController().signal } as unknown as PluginToolContext
+		try {
+			await plugin(amp)
+			const notice = String(await tools.get('fusion_review')!({ intent: 'Check changes', reason: 'Concurrency' }, ctx))
+			expect(submitted).toBe(true)
+			expect(notice).toContain('](https://amp.example/threads/T-worker)')
+			const runId = /runId: ([\da-f-]+)/i.exec(notice)![1]
+			const continuation = await end({ thread, status: 'done' })
+			expect(continuation.action).toBe('continue')
+			expect(continuation.userMessage).toContain(runId)
+			reply.resolve({ role: 'assistant', id: 1, content: [{ type: 'text', text: 'VERDICT: approve' }] })
+			const wait = tools.get('fusion_wait')!
+			expect(await wait({ runId }, ctx)).toContain('VERDICT: approve')
+			await expect(wait({ runId }, ctx)).rejects.toThrow('No pending')
+		} finally {
+			rmSync(cacheDirectory, { recursive: true, force: true })
+		}
+	})
+
 	const status = (text: string): ThreadMessage => ({ role: 'assistant', id: text, content: [
 		{ type: 'tool_use', name: 'set_thread_status', id: text, input: { status: text } },
 	] })

@@ -2,7 +2,9 @@
 
 A two-model coding mode for Amp, after Cognition's Devin Fusion idea. A frontier **lead** plans, decides, reviews, and accepts. A cheaper **sidekick** explores, implements, writes tests, and runs builds in its own persistent child thread.
 
-Each worker has one button above the composer, such as **Scout · Terra · 15s**. Tap it to see the latest activity in the same button and reveal **Full thread**. Tap again to return to the model and elapsed time. Both views update every five seconds. Only **Full thread** opens a link.
+When a Sidekick, Scout, or Reviewer starts, the lead shares a link to its thread in a progress message. Tap the link to follow the worker in Amp. If the router switches workers, the lead shares the new thread too.
+
+For a quick update, tap the button above the composer, such as **Scout · Terra · 15s**. Tap again to switch from the latest activity back to the model and elapsed time. Both views update every five seconds.
 
 Read the [experiment results](EXPERIMENTS.md) for the routing comparison, subscription runs, and the cross-Orb memory failure and fix.
 
@@ -71,8 +73,9 @@ Run `amp plugins show-agent-options` for valid model IDs and efforts. Where a cl
 
 ## Tools the lead gets
 
-- `fusion_delegate` (always visible): brief the sidekick with task, reason, label, files, constraints, and acceptance criteria. Writing tasks can reuse one persistent sidekick thread per lead while the plugin process stays connected. After a reload, the next task starts a fresh worker. Only one writing task runs at a time; `readOnly: true` tasks run in parallel in fresh scout threads with edit tools excluded. Returns the report, `STATUS`, `ESCALATION`, thread ID, time, and tokens.
+- `fusion_delegate` (always visible): brief the sidekick with task, reason, label, files, constraints, and acceptance criteria. Writing tasks can reuse one persistent sidekick thread per lead while the plugin process stays connected. After a reload, the next task starts a fresh worker. Only one writing task runs at a time; `readOnly: true` tasks run in parallel in fresh scout threads with edit tools excluded.
 - `fusion_review` (deferred, through `tool_search`/`code_exec`): one independent review for high-risk changes. If the preferred reviewer is the lead or is unavailable, try the Astra, Sol and Sonnet tiers in descending roster order. This can use a different model from the same provider. An explicit reviewer tier disables fallback.
+- `fusion_wait` (always visible): both launch tools return a thread link and a single-use `runId` once the worker accepts the brief. Share the link, then wait with that ID for the report or review verdict, timing, and token usage. If a replacement starts, share its link and wait with the new ID.
 - `fusion_status` (deferred): model assignments, routing checks, the persistent sidekick, and a ledger of every delegation with reason, outcome, escalation, attempt, time, and tokens. `cost: true` adds Amp-billed cost per worker thread.
 
 The lead mode removes `Task` and `create_thread`, so all bulk work goes through the sidekick.

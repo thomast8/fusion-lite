@@ -1,7 +1,7 @@
 // @amp-agent-mode {"key":"fusion-lite","label":"Fusion Lite, GPT"}
 // @amp-agent-mode {"key":"fusion-lite-opus","label":"Fusion Lite, Claude"}
 
-import type { DecisionModel, PluginAPI, PluginThread, QuickAction, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
+import type { DecisionModel, PluginAPI, PluginThread, PluginToolContext, PluginToolDefinition, QuickAction, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { precedentStore } from './learning'
@@ -50,6 +50,7 @@ Delegation policy:
 - Brief like a capable colleague who has not seen this conversation: objective, constraints, relevant files, and concrete acceptance criteria. Give a short "reason" for every delegation.
 - The sidekick keeps its context across calls in this thread. Send follow-ups and corrections to it (same label) instead of redoing its work.
 - Only one writing task runs at a time, which prevents overlapping edits. Run independent read-only investigations in parallel with readOnly: true (one fusion_delegate call per question, in the same turn).
+- Whenever a Fusion tool returns a worker link and runId, immediately include the Markdown link in a short progress message so the user can follow the work in Amp. Then call fusion_wait with that runId. Collect every report before ending your turn, including after a worker switch.
 - A router picks the sidekick's model tier for each task, may advise you to keep a task yourself, escalates to a stronger tier once on its own when the sidekick struggles, and compacts or switches the sidekick at cheap moments. Set "tier" only to override it, for example after it advised keeping a task you still want delegated.
 - When the result says "Router: reclaim", the task needs your judgment: take it back or ask the user; do not resend it unchanged.
 - The sidekick may push back or escalate (STATUS: needs_decision / blocked). Resolve the question yourself or ask the user; do not just resend the same brief.
@@ -295,17 +296,22 @@ export default async function (amp: PluginAPI) {
 
 	const runTurn = async (thread: PluginThread, brief: string, signal: AbortSignal, onSubmitted?: () => void) => {
 		const marker = `[fusion:${crypto.randomUUID().slice(0, 8)}]`
+		if (signal.aborted) return { key: marker.slice(8, 16), text: '', usage: null, lastContext: 0, timedOut: false, error: 'cancelled' }
 		const onAbort = () => void thread.cancel().catch(() => {})
 		signal.addEventListener('abort', onAbort, { once: true })
 		try {
 			try {
 				const [reply] = await Promise.all([
 					thread.waitForResponse({ timeoutMs: config.timeoutMinutes * 60_000 }),
-					thread.appendUserMessage({ type: 'user-message', content: `${marker}\n${brief}` }).then(onSubmitted),
+					thread.appendUserMessage({ type: 'user-message', content: `${marker}\n${brief}` }).then(() => {
+						if (signal.aborted) onAbort()
+						else onSubmitted?.()
+					}),
 				])
 				const u = await turnUsage(thread, marker).catch(() => null)
 				return { key: marker.slice(8, 16), text: textOf(reply), usage: u?.usage ?? null, lastContext: u?.lastContext ?? 0, timedOut: false, error: null }
 			} catch (err) {
+				onSubmitted = undefined // A late append must not announce a failed pass.
 				const state = await thread.state.get().catch(() => 'unknown')
 				const timedOut = state === 'running' || state === 'awaiting-approval'
 				if (timedOut) await thread.cancel().catch(() => {})
@@ -322,7 +328,7 @@ export default async function (amp: PluginAPI) {
 	const expanded = new Map<ThreadID, () => void>()
 
 	// Transcript titles are static. Show the actual assignment only after routing and reuse resolve.
-	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, task: string, brief: string, signal: AbortSignal) => {
+	const runAssigned = async (lead: PluginThread, worker: PluginThread, assignment: string, task: string, brief: string, run: WorkerRun) => {
 		const started = Date.now()
 		const [role, model] = assignment.split(' · ')
 		const base = `toggle-${role!.toLowerCase()}-progress`
@@ -343,19 +349,16 @@ export default async function (amp: PluginAPI) {
 		let collapse: (() => void) | undefined
 		let clock: ReturnType<typeof setInterval> | undefined
 		try {
-			const url = new URL(`/threads/${worker.id}`, amp.system.ampURL).href
 			command = amp.registerCommand(id, { title: `Toggle progress: ${assignment}` }, ctx => {
 				if (!active || ctx.thread?.id !== lead.id) return
 				if (collapse) return collapse()
 				expanded.get(lead.id)?.()
 
 				let timer: ReturnType<typeof setTimeout> | undefined
-				const link = lead.createQuickAction({ text: 'Full thread', action: 'open-url', args: { url } })
 				const hide = () => {
 					clearTimeout(timer)
 					expanded.delete(lead.id)
 					collapse = undefined
-					link.unsubscribe()
 					if (active) button?.update(label())
 				}
 				collapse = hide
@@ -377,7 +380,10 @@ export default async function (amp: PluginAPI) {
 			amp.logger.log('Could not display worker progress', err)
 		}
 		try {
-			return await runTurn(worker, brief, signal, () => { submitted = true })
+			return await runTurn(worker, brief, run.signal, () => {
+				submitted = true
+				run.announce(assignment, worker.id)
+			})
 		} finally {
 			active = false
 			clearInterval(clock)
@@ -431,6 +437,13 @@ export default async function (amp: PluginAPI) {
 
 	/** Credit assignment at the end of the lead's turn: did the routed model get it right? */
 	amp.on('agent.end', async (event, ctx) => {
+		// A progress message can end a turn before the lead collects its workers.
+		if (event.status === 'done') {
+			const ids = [...runs].filter(([, run]) => run.lead === event.thread.id).map(([id]) => id)
+			if (ids.length) return { action: 'continue' as const, userMessage: `Collect the remaining Fusion reports with fusion_wait before finishing. Pending runIds: ${ids.join(', ')}.` }
+		} else {
+			stopRuns(event.thread.id)
+		}
 		const items = pending.get(event.thread.id)
 		if (!items?.length) return
 		pending.delete(event.thread.id)
@@ -568,12 +581,89 @@ export default async function (amp: PluginAPI) {
 
 	// ---- Tools ---------------------------------------------------------------------------------
 
+	// The lead can post a native transcript link only between tool calls. Each accepted
+	// brief resolves one call and reserves the next for a report or a replacement worker.
+	interface WorkerRun {
+		signal: AbortSignal
+		announce(assignment: string, thread: ThreadID): void
+	}
+	type Update = { text: string } | { error: unknown } | { link: string; next: Promise<Update> }
+	const runs = new Map<string, { lead: ThreadID; next: Promise<Update>; cancel: () => void; waiting: boolean }>()
+	const collect = async (runId: string, ctx: PluginToolContext) => {
+		const run = runs.get(runId)
+		if (!run || run.lead !== ctx.thread.id) throw new Error('No pending Fusion run with this ID in this thread.')
+		if (run.waiting) throw new Error('Already waiting for this Fusion run.')
+		run.waiting = true
+		ctx.signal.addEventListener('abort', run.cancel, { once: true })
+		try {
+			if (ctx.signal.aborted) run.cancel()
+			const update = await run.next
+			ctx.signal.throwIfAborted()
+			if (!runs.has(runId)) throw new Error('Fusion run cancelled.')
+			if ('error' in update) throw update.error
+			if ('text' in update) return update.text
+			const nextId = crypto.randomUUID()
+			runs.set(nextId, { ...run, next: update.next, waiting: false })
+			return `Worker started. Share ${update.link} in a progress message now, then call fusion_wait with runId: ${nextId}.`
+		} finally {
+			ctx.signal.removeEventListener('abort', run.cancel)
+			runs.delete(runId)
+		}
+	}
+	const registerWorker = ({ execute, ...definition }: Omit<PluginToolDefinition, 'execute'> & {
+		execute(input: Record<string, unknown>, ctx: PluginToolContext, run: WorkerRun): Promise<string>
+	}) => amp.registerTool({
+		...definition,
+		async execute(input, ctx) {
+			ctx.signal.throwIfAborted()
+			const controller = new AbortController()
+			let update = Promise.withResolvers<Update>()
+			const cancel = () => {
+				controller.abort()
+				update.resolve({ error: new Error('Fusion run cancelled.') })
+			}
+			const id = crypto.randomUUID()
+			runs.set(id, { lead: ctx.thread.id, next: update.promise, cancel, waiting: false })
+			const announce = (assignment: string, thread: ThreadID) => {
+				if (controller.signal.aborted) return
+				const url = new URL(`/threads/${thread}`, amp.system.ampURL).href
+				const previous = update
+				update = Promise.withResolvers<Update>()
+				previous.resolve({ link: `[${assignment}](${url})`, next: update.promise })
+			}
+			// Keep early completions and errors until the lead collects them. Never reject an unattended promise.
+			void execute(input, ctx, { signal: controller.signal, announce }).then(
+				text => update.resolve({ text }), error => update.resolve({ error }),
+			)
+			return collect(id, ctx)
+		},
+	})
+
+	// Stop also works between the launch and wait calls, when neither tool owns a signal.
+	const stopRuns = (lead?: ThreadID) => {
+		for (const [id, run] of runs) {
+			if (lead && run.lead !== lead) continue
+			run.cancel()
+			runs.delete(id)
+		}
+	}
+	amp.onDispose(() => stopRuns())
+
 	amp.registerTool({
+		name: 'fusion_wait',
+		title: 'Wait for Fusion worker',
+		defer: false,
+		description: 'After sharing the worker link, wait for the report. If a new worker starts, share its link and wait with the new runId. Each runId is valid once in this lead thread.',
+		inputSchema: { type: 'object', properties: { runId: { type: 'string', description: 'Run ID from the worker start notice, not the thread ID.' } }, required: ['runId'] },
+		execute: (input, ctx) => collect(String(input.runId), ctx),
+	})
+
+	registerWorker({
 		name: 'fusion_delegate',
 		title: 'Delegate to sidekick',
 		defer: false,
-		transcriptGroup: { active: 'Sidekick working', complete: 'Sidekick finished' },
-		description: `Hand a bounded task to the Fusion Lite sidekick (a cheaper model; fusion_status shows assignments). Writing tasks go to one persistent sidekick thread per lead thread, which keeps its context across calls, so send follow-ups with the same label. Only one writing task runs at a time. Set readOnly for independent investigations; those run in parallel in fresh scout threads that cannot edit files. A router picks the sidekick's model tier per task, may advise you to keep the task, and escalates once to a stronger tier when the sidekick struggles. Returns the sidekick's concise report with STATUS/ESCALATION, the router's decisions, thread ID, elapsed time, and token usage. Refuses when a model would fall back to paid inference.`,
+		transcriptGroup: { active: 'Routing work', complete: 'Routed work' },
+		description: `Hand a bounded task to the Fusion Lite sidekick. Share the returned Markdown link immediately in a progress message, then call fusion_wait with the runId for the report. Writing tasks reuse one sidekick per lead thread; send follow-ups with the same label. Only one writing task runs at a time. Set readOnly for parallel investigations in fresh scouts. The router picks a model, may advise keeping the task, and can escalate once. Refuses paid fallback by default.`,
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -588,7 +678,7 @@ export default async function (amp: PluginAPI) {
 			},
 			required: ['task', 'reason'],
 		},
-		async execute(input, ctx) {
+		async execute(input, ctx, run) {
 			await loadConfig()
 			const i = input as unknown as DelegateInput & { reason: string; tier?: string }
 			const lead = ctx.thread.id
@@ -695,12 +785,12 @@ export default async function (amp: PluginAPI) {
 						switchNote = `${plan.action}: ${plan.reason}`
 						if (plan.action === 'reuse') thread = connected
 						else if (plan.action === 'handoff') {
-							handoff = await handoffSummary(connected!, ctx.signal)
+							handoff = await handoffSummary(connected!, run.signal)
 							if (!handoff) switchNote += ' (handoff summary failed; starting from the brief alone)'
 						}
 					}
 					const tier = tierOf(tierName)
-					ctx.signal.throwIfAborted()
+					run.signal.throwIfAborted()
 					thread ??= await sidekickAgent(tier, readOnly).createThread({ parentThreadID: lead })
 					workerThreads.add(thread.id)
 					await ctx.thread.addLabels(['fusion-lite']).catch(() => {})
@@ -717,16 +807,16 @@ export default async function (amp: PluginAPI) {
 						.filter(Boolean)
 						.join('\n\n')
 					const assignment = `${readOnly ? 'Scout' : 'Sidekick'} · ${modelNames[tier.model] ?? tier.model}`
-					const r = await runAssigned(ctx.thread, thread, assignment, i.task, message, ctx.signal)
+					const r = await runAssigned(ctx.thread, thread, assignment, i.task, message, run)
 					const durationMs = Date.now() - passStart
 					const usage = r.usage ? formatUsage(r.usage) : null
-					if (!readOnly && !r.error && !ctx.signal.aborted) {
+					if (!readOnly && !r.error && !run.signal.aborted) {
 						connectedSidekicks.set(lead, thread)
 						sidekicks.set(lead, { thread: thread.id, tier: tier.name, model: tier.model, contextTokens: r.lastContext, lastActiveAt: Date.now() })
 						saveSidekicks()
 					}
 					const entry = { ...base(), model: tier.model, effort: tier.effort ?? 'default', thread: thread.id, durationMs, usage, tier: tier.name, route, switch: switchNote }
-					if (ctx.signal.aborted) {
+					if (run.signal.aborted) {
 						record({ ...entry, outcome: 'cancelled', escalation: null })
 						throw new Error('Delegation cancelled.')
 					}
@@ -765,6 +855,7 @@ export default async function (amp: PluginAPI) {
 					}
 					const report = parseReport(r.text)
 					const judged = await judgeReport(lead, brief, r.text, report.status, tier.name, r.usage, attempt)
+					run.signal.throwIfAborted()
 					record({ ...entry, outcome: report.status, escalation: report.escalation, verdict: judged.note })
 					const queue = pending.get(lead) ?? []
 					const willEscalate = judged.verdict === 'escalate' && !!nextAvailableAbove(config.tiers, avail, tier.name) && pass === 0 && attempt < config.maxRetries + 1
@@ -805,12 +896,12 @@ export default async function (amp: PluginAPI) {
 		},
 	})
 
-	amp.registerTool({
+	registerWorker({
 		name: 'fusion_review',
 		title: 'Independent review',
-		transcriptGroup: { active: 'Reviewer checking changes', complete: 'Reviewer finished' },
+		transcriptGroup: { active: 'Starting reviewer', complete: 'Started reviewer' },
 		description:
-			'Ask an independent reviewer to review the current changes or commit range. Prefers another provider, with a different model on the same subscription as backup. Use once for high-risk work only. Set tier only when the user requests a specific reviewer.',
+			'Ask an independent reviewer to review the current changes or commit range. Share the returned Markdown link immediately in a progress message, then call fusion_wait with the runId for the verdict. Prefers another provider, with a different model on the same subscription as backup. Use once for high-risk work only. Set tier only when the user requests a specific reviewer.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -821,7 +912,7 @@ export default async function (amp: PluginAPI) {
 			},
 			required: ['intent', 'reason'],
 		},
-		async execute(input, ctx) {
+		async execute(input, ctx, run) {
 			await loadConfig()
 			const { intent, reason, scope, tier } = input as { intent: string; reason: string; scope?: string; tier?: string }
 			const lead = ctx.thread.id
@@ -852,12 +943,17 @@ export default async function (amp: PluginAPI) {
 					tools: { exclude: [...SIDEKICK_TOOL_EXCLUDES, ...READ_ONLY_EXCLUDES] },
 					display: { label: 'Fusion reviewer', color: '#9333ea' },
 				})
+				run.signal.throwIfAborted()
 				const thread = await reviewer.createThread({ parentThreadID: lead })
 				workerThreads.add(thread.id)
 				const assignment = `Reviewer · ${modelNames[model] ?? model}`
-				const r = await runAssigned(ctx.thread, thread, assignment, intent, `Review ${scope?.trim() || 'the uncommitted changes in this checkout (git status, git diff)'}.\n\nIntent and acceptance criteria:\n${intent}`, ctx.signal)
+				const r = await runAssigned(ctx.thread, thread, assignment, intent, `Review ${scope?.trim() || 'the uncommitted changes in this checkout (git status, git diff)'}.\n\nIntent and acceptance criteria:\n${intent}`, run)
 				const durationMs = Date.now() - t0
 				const usage = r.usage ? formatUsage(r.usage) : null
+				if (run.signal.aborted) {
+					record({ ...base, thread: thread.id, outcome: 'cancelled', escalation: null, durationMs, usage })
+					throw new Error('Review cancelled.')
+				}
 				if (r.error) {
 					record({ ...base, thread: thread.id, outcome: r.timedOut ? 'timeout' : 'error', escalation: null, durationMs, usage, error: r.error })
 					throw new Error(`${assignment} ${r.timedOut ? 'timed out' : 'failed'} (thread ${thread.id}): ${r.error}`)

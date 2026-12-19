@@ -1,5 +1,5 @@
-// @amp-agent-mode {"key":"fusion-lite","label":"Fusion Lite, GPT"}
-// @amp-agent-mode {"key":"fusion-lite-opus","label":"Fusion Lite, Claude"}
+// @amp-agent-mode {"key":"fusion-lite-gpt","label":"Fusion Lite, GPT"}
+// @amp-agent-mode {"key":"fusion-lite-claude","label":"Fusion Lite, Claude"}
 
 import type { DecisionModel, PluginAPI, PluginThread, PluginToolContext, PluginToolDefinition, QuickAction, Subscription, ThreadID, ThreadMessage } from '@ampcode/plugin'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -198,8 +198,8 @@ export default async function (amp: PluginAPI) {
 	}
 	const registerMode = () => {
 		for (const mode of modes.splice(0)) mode.unsubscribe()
-		addMode('fusion-lite', 'Fusion Lite, GPT', config.leadModel)
-		addMode('fusion-lite-opus', 'Fusion Lite, Claude', 'anthropic/claude-opus-5-5')
+		addMode('fusion-lite-gpt', 'Fusion Lite, GPT', config.leadModel)
+		addMode('fusion-lite-claude', 'Fusion Lite, Claude', 'anthropic/claude-opus-5-5')
 	}
 	const activeLead = async (thread: PluginThread) => {
 		const { definition } = await thread.agent()

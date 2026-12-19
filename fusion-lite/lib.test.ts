@@ -8,13 +8,15 @@ import { historyContent, historyExamples, precedentStore } from './learning'
 import { DEFAULTS, exhaustedProviders, nearestAvailable, precedents, ruleCredit, nextAvailableAbove, parseReport, parseRouting, planSwitch, resolveConfig, routingBlocker, ruleVerdict, sumUsage, workerProgress } from './lib'
 
 describe('worker progress', () => {
-	test('the lead gets the submitted worker link before the report and can collect it once across turns', async () => {
+	test('the lead can collect a linked report once across turns even if archiving fails', async () => {
 		const cacheDirectory = mkdtempSync(join(tmpdir(), 'fusion-test-'))
 		const tools = new Map<string, PluginToolDefinition['execute']>()
 		const reply = Promise.withResolvers<ThreadMessage>()
 		let submitted = false
+		let archiveFailed = false
 		const worker = {
 			id: 'T-worker', messages: async () => [], waitForResponse: () => reply.promise,
+			state: { get: async () => 'idle' },
 			appendUserMessage: async () => { submitted = true },
 			cancel: async () => { throw new Error('Unexpected cancellation') },
 		}
@@ -22,7 +24,14 @@ describe('worker progress', () => {
 		const amp = {
 			system: { cacheDirectory, ampURL: 'https://amp.example' },
 			configuration: { get: async () => ({}), subscribe() {} }, logger: { log() {} },
-			$: async () => ({ stdout: chatgpt }), createAgent: () => ({ createThread: async () => worker }),
+			$: async (strings: TemplateStringsArray, ...args: string[]) => {
+				if (String.raw(strings, ...args) === 'amp threads archive T-worker') {
+					archiveFailed = true
+					throw new Error('Archive unavailable')
+				}
+				return { stdout: chatgpt }
+			},
+			createAgent: () => ({ createThread: async () => worker }),
 			registerAgentMode() {}, registerCommand() {}, onDispose() {},
 			on(name: string, callback: typeof end) { if (name === 'agent.end') end = callback },
 			registerTool(tool: PluginToolDefinition) { tools.set(tool.name, tool.execute) },
@@ -41,10 +50,115 @@ describe('worker progress', () => {
 			reply.resolve({ role: 'assistant', id: 1, content: [{ type: 'text', text: 'VERDICT: approve' }] })
 			const wait = tools.get('fusion_wait')!
 			expect(await wait({ runId }, ctx)).toContain('VERDICT: approve')
+			expect(archiveFailed).toBe(true)
 			await expect(wait({ runId }, ctx)).rejects.toThrow('No pending')
 		} finally {
 			rmSync(cacheDirectory, { recursive: true, force: true })
 		}
+	})
+
+	const archiveFixture = async (scripts: string[][]) => {
+		const cacheDirectory = mkdtempSync(join(tmpdir(), 'fusion-test-'))
+		const tools = new Map<string, PluginToolDefinition['execute']>()
+		const events: string[] = []
+		let workerCount = 0
+		const busy = new Set<string>()
+		let failCreation = false
+		const amp = {
+			system: { cacheDirectory, ampURL: 'https://amp.example' },
+			configuration: { get: async () => ({ 'fusionLite.decisionModel': 'none', 'fusionLite.tiers': [
+				{ name: 'first', model: 'test/first' }, { name: 'second', model: 'test/second' },
+			] }), subscribe() {} },
+			logger: { log() {} },
+			$: async (strings: TemplateStringsArray, ...args: string[]) => {
+				const command = String.raw(strings, ...args)
+				if (command.startsWith('amp threads archive ')) events.push(`${command.slice('amp threads archive '.length)}: archived`)
+				return { stdout: chatgpt, exitCode: 0 }
+			},
+			createAgent: () => ({ createThread: async () => {
+				if (failCreation) { failCreation = false; throw new Error('creation failed') }
+				const replies = scripts[workerCount++]!
+				const id = `T-worker-${workerCount}`
+				events.push(`${id}: created`)
+				return {
+					id, messages: async () => [], state: { get: async () => busy.has(id) ? 'running' : 'idle' },
+					waitForResponse: async () => ({ role: 'assistant' as const, id: 1, content: [{ type: 'text' as const, text: replies.shift()! }] }),
+					appendUserMessage: async ({ content }: { content: string }) => { events.push(`${id}: ${content.includes('Write a handoff') ? 'handoff' : 'task'}`) },
+				}
+			} }),
+			registerAgentMode() {}, registerCommand() {}, onDispose() {}, on() {},
+			registerTool(tool: PluginToolDefinition) { tools.set(tool.name, tool.execute) },
+		} as unknown as PluginAPI
+		const thread = { id: 'T-lead', agent: async () => ({ definition: { mode: 'lead' } }), addLabels: async () => {}, createQuickAction() {} }
+		const ctx = { thread, signal: new AbortController().signal } as unknown as PluginToolContext
+		await plugin(amp)
+		const start = async (name: string, input: Record<string, unknown>) => {
+			const notice = String(await tools.get(name)!(input, ctx))
+			const runId = /runId: ([\da-f-]+)/i.exec(notice)?.[1]
+			expect(runId).toBeDefined()
+			return { notice, runId: runId! }
+		}
+		return {
+			events, start, busy,
+			wait: (runId: string) => tools.get('fusion_wait')!({ runId }, ctx),
+			failNextCreation: () => { failCreation = true },
+			close: () => rmSync(cacheDirectory, { recursive: true, force: true }),
+		}
+	}
+
+	test.each(['approve', 'changes_requested'])('archives the review only when collected: %s', async verdict => {
+		const f = await archiveFixture([[`VERDICT: ${verdict}`]])
+		try {
+			const { notice, runId } = await f.start('fusion_review', { intent: 'Check changes', reason: 'Concurrency' })
+			expect(notice).toContain('](https://amp.example/threads/T-worker-1)')
+			// Let the already-resolved response finish before the lead collects it.
+			await new Promise(resolve => setTimeout(resolve, 0))
+			expect(f.events).not.toContain('T-worker-1: archived')
+			expect(await f.wait(runId)).toContain(`VERDICT: ${verdict}`)
+			expect(f.events.filter(e => e.endsWith(': archived'))).toEqual(['T-worker-1: archived'])
+		} finally { f.close() }
+	})
+
+	test('archives only idle, completed workers when reports arrive out of order', async () => {
+		const f = await archiveFixture([
+			['STATUS: done\nESCALATION: none'], ['Review incomplete'], ['STATUS: blocked\nESCALATION: missing access'], ['VERDICT: approve'],
+		])
+		try {
+			const scout = await f.start('fusion_delegate', { task: 'Investigate', reason: 'Read only', readOnly: true, tier: 'second' })
+			const review = await f.start('fusion_review', { intent: 'Review', reason: 'Risk' })
+			expect(await f.wait(review.runId)).toContain('Review incomplete')
+			const blocked = await f.start('fusion_delegate', { task: 'Investigate access', reason: 'Read only', readOnly: true, tier: 'second' })
+			expect(await f.wait(blocked.runId)).toContain('STATUS: blocked')
+			const busy = await f.start('fusion_review', { intent: 'Review again', reason: 'Risk' })
+			f.busy.add('T-worker-4')
+			expect(await f.wait(busy.runId)).toContain('VERDICT: approve')
+			expect(f.events.filter(e => e.endsWith(': archived'))).toEqual([])
+			expect(await f.wait(scout.runId)).toContain('STATUS: done')
+			expect(f.events.filter(e => e.endsWith(': archived'))).toEqual(['T-worker-1: archived'])
+		} finally { f.close() }
+	})
+
+	test('keeps a reusable writer until a different writer replaces it after handoff', async () => {
+		const done = 'STATUS: done\nESCALATION: none'
+		const f = await archiveFixture([[done, done, `Summary of previous work\n${done}`, `Summary of previous work\n${done}`], [done]])
+		try {
+			const first = await f.start('fusion_delegate', { task: 'Write', reason: 'Implementation', tier: 'first' })
+			await f.wait(first.runId)
+			const reuse = await f.start('fusion_delegate', { task: 'Follow up', reason: 'Implementation', tier: 'first' })
+			expect(reuse.notice).toContain('](https://amp.example/threads/T-worker-1)')
+			await f.wait(reuse.runId)
+			expect(f.events).not.toContain('T-worker-1: archived')
+			f.failNextCreation()
+			await expect(f.start('fusion_delegate', { task: 'Failed switch', reason: 'Implementation', tier: 'second' })).rejects.toThrow('creation failed')
+			expect(f.events).not.toContain('T-worker-1: archived')
+			const replacement = await f.start('fusion_delegate', { task: 'Switch', reason: 'Implementation', tier: 'second' })
+			expect(replacement.notice).toContain('](https://amp.example/threads/T-worker-2)')
+			await f.wait(replacement.runId)
+			expect(f.events).toContain('T-worker-1: handoff')
+			expect(f.events.lastIndexOf('T-worker-1: handoff')).toBeLessThan(f.events.indexOf('T-worker-2: created'))
+			expect(f.events.filter(e => e.endsWith(': archived'))).toEqual(['T-worker-1: archived'])
+			expect(f.events.indexOf('T-worker-2: created')).toBeLessThan(f.events.indexOf('T-worker-1: archived'))
+		} finally { f.close() }
 	})
 
 	const status = (text: string): ThreadMessage => ({ role: 'assistant', id: text, content: [

@@ -6,6 +6,8 @@ When a Sidekick, Scout, or Reviewer starts, the lead shares a link to its thread
 
 For a quick update, tap the button above the composer, such as **Scout · Terra · 15s**. Tap again to switch from the latest activity back to the model and elapsed time. Both views update every five seconds.
 
+When the lead collects a report, Fusion Lite archives the idle Scout that completed the task or the Reviewer that delivered a verdict, including a request for changes. A reusable Sidekick stays available for follow-ups until another Sidekick replaces it. Failed, blocked, and incomplete workers stay visible. You can still open archived threads from their links in the conversation.
+
 Read the [experiment results](EXPERIMENTS.md) for the routing comparison, subscription runs, and the cross-Orb memory failure and fix.
 
 | Role | Default | Billed through |

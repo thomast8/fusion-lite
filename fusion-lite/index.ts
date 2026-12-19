@@ -156,7 +156,9 @@ export default async function (amp: PluginAPI) {
 		})(),
 	)
 	const saveSidekicks = () => writeFileSync(sidekickFile, JSON.stringify(Object.fromEntries(sidekicks), null, 2))
-	const connectedSidekicks = new Map<ThreadID, PluginThread>()
+	// Each writing pass gets its own record, so a late collection cannot mark a later pass complete.
+	interface ConnectedWriter { thread: PluginThread; completed: boolean }
+	const connectedSidekicks = new Map<ThreadID, ConnectedWriter>()
 	const workerThreads = new Set<ThreadID>([...sidekicks.values()].map((s) => s.thread))
 	const writerBusy = new Set<ThreadID>()
 	const inFlight = new Map<ThreadID, number>()
@@ -586,9 +588,20 @@ export default async function (amp: PluginAPI) {
 	interface WorkerRun {
 		signal: AbortSignal
 		announce(assignment: string, thread: ThreadID): void
+		archive?: PluginThread
+		completedWriter?: ConnectedWriter
 	}
-	type Update = { text: string } | { error: unknown } | { link: string; next: Promise<Update> }
+	type Update = { text: string; result: WorkerRun } | { error: unknown } | { link: string; next: Promise<Update> }
 	const runs = new Map<string, { lead: ThreadID; next: Promise<Update>; cancel: () => void; waiting: boolean }>()
+	const archiveWorker = async (worker: PluginThread, signal: AbortSignal) => {
+		try {
+			if (await worker.state.get() !== 'idle' || signal.aborted) return
+			const { exitCode } = await amp.$`amp threads archive ${worker.id}`
+			if (exitCode !== 0) amp.logger.log(`Could not archive Fusion worker ${worker.id}: exit ${exitCode}`)
+		} catch (err) {
+			amp.logger.log(`Could not archive Fusion worker ${worker.id}`, err)
+		}
+	}
 	const collect = async (runId: string, ctx: PluginToolContext) => {
 		const run = runs.get(runId)
 		if (!run || run.lead !== ctx.thread.id) throw new Error('No pending Fusion run with this ID in this thread.')
@@ -601,7 +614,13 @@ export default async function (amp: PluginAPI) {
 			ctx.signal.throwIfAborted()
 			if (!runs.has(runId)) throw new Error('Fusion run cancelled.')
 			if ('error' in update) throw update.error
-			if ('text' in update) return update.text
+			if ('text' in update) {
+				const { completedWriter, archive } = update.result
+				if (completedWriter) completedWriter.completed = true
+				// Sidebar cleanup must not delay a completed report.
+				if (archive) void archiveWorker(archive, ctx.signal)
+				return update.text
+			}
 			const nextId = crypto.randomUUID()
 			runs.set(nextId, { ...run, next: update.next, waiting: false })
 			return `Worker started. Share ${update.link} in a progress message now, then call fusion_wait with runId: ${nextId}.`
@@ -632,8 +651,9 @@ export default async function (amp: PluginAPI) {
 				previous.resolve({ link: `[${assignment}](${url})`, next: update.promise })
 			}
 			// Keep early completions and errors until the lead collects them. Never reject an unattended promise.
-			void execute(input, ctx, { signal: controller.signal, announce }).then(
-				text => update.resolve({ text }), error => update.resolve({ error }),
+			const workerRun: WorkerRun = { signal: controller.signal, announce }
+			void execute(input, ctx, workerRun).then(
+				text => update.resolve({ text, result: workerRun }), error => update.resolve({ error }),
 			)
 			return collect(id, ctx)
 		},
@@ -771,12 +791,13 @@ export default async function (amp: PluginAPI) {
 					let thread: PluginThread | undefined
 					let switchNote: string
 					let handoff: string | null = null
+					let previousWriter = readOnly ? undefined : connectedSidekicks.get(lead)
 					if (readOnly) {
 						switchNote = 'fresh scout'
 					} else {
 						// A thread whose model changed with the config, or is no longer billed to a subscription, is not reused.
 						const rec = sidekicks.get(lead)
-						const connected = connectedSidekicks.get(lead)
+						const connected = previousWriter?.thread
 						const cur = rec && connected?.id === rec.thread && rec.model === tierOf(rec.tier).model && avail.has(rec.tier) && await eligible(rec.model) ? rec : undefined
 						const plan = cur && i.tier && cur.tier !== tierName
 							? { action: 'handoff', tier: tierName, reason: 'explicit tier override' }
@@ -786,7 +807,11 @@ export default async function (amp: PluginAPI) {
 						if (plan.action === 'reuse') thread = connected
 						else if (plan.action === 'handoff') {
 							handoff = await handoffSummary(connected!, run.signal)
-							if (!handoff) switchNote += ' (handoff summary failed; starting from the brief alone)'
+							if (!handoff) {
+								previousWriter = undefined
+								connectedSidekicks.set(lead, { thread: connected!, completed: false })
+								switchNote += ' (handoff summary failed; starting from the brief alone)'
+							}
 						}
 					}
 					const tier = tierOf(tierName)
@@ -807,11 +832,14 @@ export default async function (amp: PluginAPI) {
 						.filter(Boolean)
 						.join('\n\n')
 					const assignment = `${readOnly ? 'Scout' : 'Sidekick'} · ${modelNames[tier.model] ?? tier.model}`
+					const writer = readOnly ? undefined : { thread, completed: false }
+					if (writer && previousWriter?.thread === thread) connectedSidekicks.set(lead, writer)
 					const r = await runAssigned(ctx.thread, thread, assignment, i.task, message, run)
 					const durationMs = Date.now() - passStart
 					const usage = r.usage ? formatUsage(r.usage) : null
-					if (!readOnly && !r.error && !run.signal.aborted) {
-						connectedSidekicks.set(lead, thread)
+					if (writer && !r.error && !run.signal.aborted) {
+						if (previousWriter?.completed && previousWriter.thread.id !== thread.id) run.archive = previousWriter.thread
+						connectedSidekicks.set(lead, writer)
 						sidekicks.set(lead, { thread: thread.id, tier: tier.name, model: tier.model, contextTokens: r.lastContext, lastActiveAt: Date.now() })
 						saveSidekicks()
 					}
@@ -879,7 +907,13 @@ export default async function (amp: PluginAPI) {
 						attempts.set(attemptKey, attempt)
 						continue
 					}
-					if (judged.verdict === 'accept' && report.status === 'done') attempts.delete(attemptKey)
+					if (judged.verdict === 'accept' && report.status === 'done') {
+						attempts.delete(attemptKey)
+						if (!report.escalation) {
+							if (writer) run.completedWriter = writer
+							else run.archive = thread
+						}
+					}
 					const advice =
 						judged.verdict === 'accept'
 							? 'Verify the acceptance criteria that matter yourself before accepting this work.'
@@ -960,6 +994,7 @@ export default async function (amp: PluginAPI) {
 				}
 				const verdict = /VERDICT:\s*(approve|changes_requested)/i.exec(r.text)?.[1]?.toLowerCase() as 'approve' | 'changes_requested' | undefined
 				record({ ...base, thread: thread.id, outcome: verdict ?? 'unknown', escalation: null, durationMs, usage })
+				if (verdict) run.archive = thread
 				return `${assignment} (${config.reviewerEffort}) · thread ${thread.id} · ${formatDuration(durationMs)}\nUsage: ${usage ?? 'unavailable'}\nVerdict: ${verdict ?? 'unknown'}\n\n${r.text.trim()}\n\nWeigh each finding yourself; do not start another review round for the same change.`
 			} finally {
 				release()
